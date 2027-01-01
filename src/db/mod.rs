@@ -5,7 +5,7 @@ pub mod users;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
-use sqlx::{Postgres, QueryBuilder};
+use sqlx::{AssertSqlSafe, Postgres, QueryBuilder};
 
 use crate::auth::IssuedToken;
 use crate::config::Config;
@@ -25,7 +25,7 @@ pub async fn connect_with_timeout(
         .after_connect(move |conn, _meta| {
             Box::pin(async move {
                 let sql = format!("SET statement_timeout = {statement_timeout_ms}");
-                sqlx::query(&sql).execute(conn).await?;
+                sqlx::query(AssertSqlSafe(sql)).execute(conn).await?;
                 Ok(())
             })
         })
