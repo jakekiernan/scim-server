@@ -30,7 +30,8 @@ The process is stateless. Health checks need no token; every `/scim/v2` route do
 - RFC 7643 / 7644 Users and Groups
 - Discovery: `/ServiceProviderConfig`, `/Schemas`, `/ResourceTypes`
 - Filtering (`eq`, `ne`, `co`, `sw`, `ew`, `gt`, `ge`, `lt`, `le`, `pr`) with `and` / `or` / `not`
-- Pagination and sorting
+- Index pagination (`startIndex` / `count`) and RFC 9865 cursor pagination (`cursor` / `count`)
+- Sorting
 - PATCH `add` / `replace` / `remove`, including Okta and Entra ID quirks
 - Weak ETags and `If-Match` / `If-None-Match`
 - Bearer-token auth with HMAC-SHA-256 hashes and a server pepper
@@ -108,6 +109,17 @@ curl -sS -X POST "$BASE/scim/v2/Users" \
   }'
 ```
 
+Page users with a cursor (`cursor` empty on the first request):
+
+```bash
+curl -sS -G "$BASE/scim/v2/Users" \
+  -H "Authorization: Bearer $TOKEN" \
+  --data-urlencode 'cursor=' \
+  --data-urlencode 'count=2'
+```
+
+The response includes `nextCursor` until the last page. Repeat the same query with `cursor` set to that value. `previousCursor` is returned after the first page.
+
 Look the user up the way Okta does:
 
 ```bash
@@ -183,6 +195,7 @@ curl -sS "$BASE/readyz"
 | `DATABASE_URL` | yes | Postgres connection string |
 | `SCIM_TOKEN_PEPPER` | yes | HMAC pepper for token hashes, at least 32 characters |
 | `SCIM_BASE_URL` | no | Public base URL used in `meta.location` |
+| `SCIM_CURSOR_TIMEOUT_SECS` | no | Cursor lifetime in seconds, default `3600` |
 | `BIND_ADDR` | no | Listen address, default `0.0.0.0:8080` |
 | `SCIM_BOOTSTRAP_TOKEN` | no | If set and no tokens exist, hash and store this token at startup |
 | `LOG_FORMAT` | no | `json` (default) or `pretty` |

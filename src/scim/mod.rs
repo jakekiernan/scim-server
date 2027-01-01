@@ -1,3 +1,4 @@
+pub mod cursor;
 pub mod discovery;
 pub mod filter;
 pub mod patch;

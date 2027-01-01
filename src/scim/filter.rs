@@ -854,11 +854,49 @@ pub fn escape_like(value: &str) -> String {
         .replace('_', "\\_")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortValueKind {
+    Text,
+    Uuid,
+    Timestamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortField {
+    UserName,
+    DisplayName,
+    Id,
+    Created,
+    LastModified,
+}
+
+#[derive(Debug, Clone)]
+pub struct SortSpec {
+    pub column_sql: String,
+    pub tie_sql: &'static str,
+    pub descending: bool,
+    pub nullable: bool,
+    pub value_kind: SortValueKind,
+    pub field: SortField,
+}
+
+impl SortSpec {
+    pub fn order_sql(&self, reverse: bool) -> String {
+        let descending = self.descending ^ reverse;
+        let direction = if descending { "DESC" } else { "ASC" };
+        let tie_direction = if reverse { "DESC" } else { "ASC" };
+        format!(
+            "{} {direction}, {} {tie_direction}",
+            self.column_sql, self.tie_sql
+        )
+    }
+}
+
 pub fn sort_sql(
     kind: ResourceKind,
     sort_by: Option<&str>,
     sort_order: Option<&str>,
-) -> AppResult<String> {
+) -> AppResult<SortSpec> {
     let descending = match sort_order.map(|value| value.to_ascii_lowercase()) {
         None => false,
         Some(value) if value == "ascending" => false,
@@ -869,38 +907,82 @@ pub fn sort_sql(
             ))
         }
     };
-    let direction = if descending { "DESC" } else { "ASC" };
-    let column = match (kind, sort_by.map(|value| value.to_ascii_lowercase())) {
-        (_, None) => match kind {
-            ResourceKind::User => "u.user_name_normalized".to_string(),
-            ResourceKind::Group => "g.display_name_normalized".to_string(),
-        },
-        (ResourceKind::User, Some(value)) if value == "username" => {
-            "u.user_name_normalized".to_string()
-        }
-        (ResourceKind::User, Some(value)) if value == "displayname" => {
-            "lower(u.display_name)".to_string()
-        }
-        (ResourceKind::User, Some(value)) if value == "id" => "u.id".to_string(),
-        (ResourceKind::User, Some(value)) if value == "meta.created" || value == "created" => {
-            "u.created_at".to_string()
-        }
-        (ResourceKind::User, Some(value))
-            if value == "meta.lastmodified" || value == "lastmodified" =>
-        {
-            "u.updated_at".to_string()
-        }
-        (ResourceKind::Group, Some(value)) if value == "displayname" => {
-            "g.display_name_normalized".to_string()
-        }
-        (ResourceKind::Group, Some(value)) if value == "id" => "g.id".to_string(),
-        _ => return Err(AppError::invalid_value("sortBy is not supported")),
-    };
-    let tie = match kind {
+    let (column_sql, nullable, value_kind, field) =
+        match (kind, sort_by.map(|value| value.to_ascii_lowercase())) {
+            (_, None) => match kind {
+                ResourceKind::User => (
+                    "u.user_name_normalized".to_string(),
+                    false,
+                    SortValueKind::Text,
+                    SortField::UserName,
+                ),
+                ResourceKind::Group => (
+                    "g.display_name_normalized".to_string(),
+                    false,
+                    SortValueKind::Text,
+                    SortField::DisplayName,
+                ),
+            },
+            (ResourceKind::User, Some(value)) if value == "username" => (
+                "u.user_name_normalized".to_string(),
+                false,
+                SortValueKind::Text,
+                SortField::UserName,
+            ),
+            (ResourceKind::User, Some(value)) if value == "displayname" => (
+                "lower(u.display_name)".to_string(),
+                true,
+                SortValueKind::Text,
+                SortField::DisplayName,
+            ),
+            (ResourceKind::User, Some(value)) if value == "id" => (
+                "u.id".to_string(),
+                false,
+                SortValueKind::Uuid,
+                SortField::Id,
+            ),
+            (ResourceKind::User, Some(value)) if value == "meta.created" || value == "created" => (
+                "u.created_at".to_string(),
+                false,
+                SortValueKind::Timestamp,
+                SortField::Created,
+            ),
+            (ResourceKind::User, Some(value))
+                if value == "meta.lastmodified" || value == "lastmodified" =>
+            {
+                (
+                    "u.updated_at".to_string(),
+                    false,
+                    SortValueKind::Timestamp,
+                    SortField::LastModified,
+                )
+            }
+            (ResourceKind::Group, Some(value)) if value == "displayname" => (
+                "g.display_name_normalized".to_string(),
+                false,
+                SortValueKind::Text,
+                SortField::DisplayName,
+            ),
+            (ResourceKind::Group, Some(value)) if value == "id" => (
+                "g.id".to_string(),
+                false,
+                SortValueKind::Uuid,
+                SortField::Id,
+            ),
+            _ => return Err(AppError::invalid_value("sortBy is not supported")),
+        };
+    let tie_sql = match kind {
         ResourceKind::User => "u.id",
         ResourceKind::Group => "g.id",
     };
-    Ok(format!("{column} {direction}, {tie} ASC"))
+    Ok(SortSpec {
+        column_sql,
+        tie_sql,
+        descending,
+        nullable,
+        value_kind,
+        field,
+    })
 }
 
 #[cfg(test)]
@@ -986,7 +1068,7 @@ mod tests {
         let compiled = compile_filter(&filter, ResourceKind::Group).unwrap();
         assert!(compiled.sql.contains("group_members"));
         let sort = sort_sql(ResourceKind::User, Some("userName"), Some("descending")).unwrap();
-        assert!(sort.contains("DESC"));
+        assert!(sort.order_sql(false).contains("DESC"));
     }
 
     #[test]

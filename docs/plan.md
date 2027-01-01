@@ -26,7 +26,7 @@ The server is a **service provider** (the app being provisioned into). It is not
 | Resources | `/Users`, `/Groups`, `/ServiceProviderConfig`, `/Schemas`, `/ResourceTypes`. |
 | User schema | Core User plus the Enterprise User extension (`urn:ietf:params:scim:schemas:extension:enterprise:2.0:User`). Unknown attributes are stored and echoed so IdP mappings round-trip. |
 | Group schema | Core Group with `members` referencing Users or nested Groups. |
-| Query | `filter`, `startIndex`, `count`, `sortBy`, `sortOrder`, `attributes`, `excludedAttributes`. |
+| Query | `filter`, `startIndex`, `count`, `cursor`, `sortBy`, `sortOrder`, `attributes`, `excludedAttributes`. Index pagination remains the default. Cursor pagination follows RFC 9865 and uses keyset seeks. |
 | Filter operators | `eq`, `ne`, `co`, `sw`, `ew`, `gt`, `ge`, `lt`, `le`, `pr`, combined with `and` / `or` / `not` and parentheses. |
 | PATCH | `add`, `replace`, `remove`, including path-less operations and Okta/Entra quirks listed below. |
 | Concurrency | Weak ETags (`meta.version` / `ETag` / `If-Match` / `If-None-Match`). |
@@ -58,7 +58,7 @@ These are treated as functional requirements, not optional polish:
 6. **Entra group member removal.** `"op": "Remove"`, `"path": "members"`, `"value": [{ "value": "<id>" }]`. A literal RFC reading would wipe the group; this server removes only the listed members.
 7. **Entra group create.** Accept the extra Microsoft schema URI on Group POST and ignore it.
 8. **Soft disable.** `active=false` keeps the user GET-able. `DELETE` is a hard delete and returns 204.
-9. **Discovery.** `/ServiceProviderConfig` advertises patch, filter, sort, etag, and the lack of bulk/changePassword.
+9. **Discovery.** `/ServiceProviderConfig` advertises patch, filter, sort, etag, pagination (`cursor` and `index`, default `index`), and the lack of bulk/changePassword.
 
 ## Architecture
 
@@ -210,9 +210,11 @@ Base path: `/scim/v2`.
 | PATCH | `/scim/v2/Groups/{id}` | bearer | 200 |
 | DELETE | `/scim/v2/Groups/{id}` | bearer | 204 |
 
-List query parameters: `filter`, `startIndex` (1-based, values `< 1` become 1), `count` (negative becomes 0; capped by `maxResults`), `sortBy`, `sortOrder` (`ascending` default, or `descending`), `attributes`, `excludedAttributes`.
+List query parameters: `filter`, `startIndex` (1-based, values `< 1` become 1), `count` (negative becomes 0; capped by `maxResults`), `cursor` (RFC 9865; empty on the first cursor page), `sortBy`, `sortOrder` (`ascending` default, or `descending`), `attributes`, `excludedAttributes`.
 
-Default page size is 100. Maximum is 200, advertised as `filter.maxResults`.
+When `cursor` is present, the response omits `startIndex` and includes `nextCursor` until the last page. `previousCursor` is returned after the first page. Cursors are AES-256-GCM sealed with a key derived from `SCIM_TOKEN_PEPPER`, bound to the resource type, filter, sort, and count, and expire after `SCIM_CURSOR_TIMEOUT_SECS` (default 3600). Malformed or tampered cursors return `invalidCursor`; expired cursors return `expiredCursor`; a later request whose `count` differs from the cursor returns `invalidCount`. Cursor pages use keyset seeks on the sort column and `id`, not `OFFSET`. Combining `cursor` with `startIndex` is rejected.
+
+Default page size is 100. Maximum is 200, advertised as `filter.maxResults` and `pagination.maxPageSize`.
 
 ### Error responses
 
@@ -231,6 +233,9 @@ Every SCIM error uses:
 | --- | --- | --- |
 | Malformed JSON or schema | 400 | `invalidSyntax` |
 | Bad filter | 400 | `invalidFilter` |
+| Malformed or tampered cursor | 400 | `invalidCursor` |
+| Expired cursor | 400 | `expiredCursor` |
+| Cursor `count` mismatch | 400 | `invalidCount` |
 | Bad PATCH path | 400 | `invalidPath` |
 | PATCH remove with no path | 400 | `noTarget` |
 | Invalid attribute value | 400 | `invalidValue` |
@@ -312,7 +317,7 @@ A test binary starts the axum app against Postgres (`DATABASE_URL`), applies mig
 - Discovery documents.
 - User CRUD, uniqueness 409, `active=false` still GET-able, DELETE 404 afterwards.
 - `filter=userName eq "..."` including case differences.
-- `co` / `sw` / `pr`, `and` / `or`, pagination, sorting.
+- `co` / `sw` / `pr`, `and` / `or`, index pagination, cursor pagination (forward, backward, insert stability, malformed/expired cursors), sorting.
 - PATCH quirks for Okta and Entra.
 - Group CRUD and membership add/remove/replace, including the Entra wipe-trap payload.
 - ETag / If-Match 412 / If-None-Match 304.
@@ -364,5 +369,6 @@ Milestones 2–9 land in the implementation pull request that follows the plan c
 
 - RFC 7643 — SCIM Core Schema
 - RFC 7644 — SCIM Protocol
+- RFC 9865 — Cursor-Based Pagination of SCIM Resources
 - Okta SCIM 2.0 reference (userName filter, PATCH deactivate, group membership)
 - Microsoft Entra ID SCIM compatibility known issues (`active: "False"`, member remove value arrays)

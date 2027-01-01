@@ -24,6 +24,7 @@ Please do not include real directory data, production tokens, or employer system
 - Logs omit `Authorization`, query strings, request bodies, and resource attributes.
 - Filter SQL is compiled from an attribute allow-list and bound parameters.
 - Optional SCIM `password` values are hashed with Argon2id and never returned.
+- Cursor values are AES-256-GCM sealed. Forged or truncated cursors fail closed with `invalidCursor`. Possession of a cursor does not grant access; list requests still require a valid bearer token.
 
 ## Deliberate tradeoffs
 

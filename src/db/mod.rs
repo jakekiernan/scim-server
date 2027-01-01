@@ -10,7 +10,8 @@ use sqlx::{AssertSqlSafe, Postgres, QueryBuilder};
 use crate::auth::IssuedToken;
 use crate::config::Config;
 use crate::error::AppResult;
-use crate::scim::filter::{CompiledFilter, SqlValue};
+use crate::scim::cursor::{CursorBound, SortValue};
+use crate::scim::filter::{CompiledFilter, SortSpec, SqlValue};
 
 pub async fn connect(database_url: &str) -> anyhow::Result<PgPool> {
     connect_with_timeout(database_url, 5_000).await
@@ -61,10 +62,22 @@ pub async fn bootstrap_token(pool: &PgPool, config: &Config) -> AppResult<()> {
 }
 
 pub fn push_filter(builder: &mut QueryBuilder<Postgres>, filter: Option<&CompiledFilter>) {
+    let _ = push_where_filter(builder, filter);
+}
+
+pub fn push_where_filter(
+    builder: &mut QueryBuilder<Postgres>,
+    filter: Option<&CompiledFilter>,
+) -> bool {
     let Some(filter) = filter else {
-        return;
+        return false;
     };
     builder.push(" WHERE ");
+    push_filter_sql(builder, filter);
+    true
+}
+
+fn push_filter_sql(builder: &mut QueryBuilder<Postgres>, filter: &CompiledFilter) {
     let mut remaining = filter.sql.as_str();
     while let Some(pos) = remaining.find('$') {
         builder.push(&remaining[..pos]);
@@ -90,6 +103,211 @@ pub fn push_filter(builder: &mut QueryBuilder<Postgres>, filter: Option<&Compile
         remaining = &after[digits..];
     }
     builder.push(remaining);
+}
+
+/// Seek predicate for keyset pagination. `after` selects rows that sort after
+/// the bound in the query's forward order (RFC 9865 next page).
+pub fn push_seek(
+    builder: &mut QueryBuilder<Postgres>,
+    sort: &SortSpec,
+    bound: &CursorBound,
+    after: bool,
+    has_where: bool,
+) {
+    if has_where {
+        builder.push(" AND ");
+    } else {
+        builder.push(" WHERE ");
+    }
+    builder.push("(");
+    if after {
+        push_after(builder, sort, bound);
+    } else {
+        push_before(builder, sort, bound);
+    }
+    builder.push(")");
+}
+
+fn push_after(builder: &mut QueryBuilder<Postgres>, sort: &SortSpec, bound: &CursorBound) {
+    match (&bound.sort_value, sort.descending, sort.nullable) {
+        (SortValue::Text(None), false, true) => {
+            builder.push(sort.column_sql.as_str());
+            builder.push(" IS NULL AND ");
+            builder.push(sort.tie_sql);
+            builder.push(" > ");
+            builder.push_bind(bound.id);
+        }
+        (SortValue::Text(None), true, true) => {
+            builder.push("((");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" IS NULL AND ");
+            builder.push(sort.tie_sql);
+            builder.push(" > ");
+            builder.push_bind(bound.id);
+            builder.push(") OR ");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" IS NOT NULL)");
+        }
+        (SortValue::Text(Some(value)), false, nullable) => {
+            builder.push("(");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" > ");
+            builder.push_bind(value.clone());
+            builder.push(" OR (");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" = ");
+            builder.push_bind(value.clone());
+            builder.push(" AND ");
+            builder.push(sort.tie_sql);
+            builder.push(" > ");
+            builder.push_bind(bound.id);
+            builder.push(")");
+            if nullable {
+                builder.push(" OR ");
+                builder.push(sort.column_sql.as_str());
+                builder.push(" IS NULL");
+            }
+            builder.push(")");
+        }
+        (SortValue::Text(Some(value)), true, _) => {
+            builder.push("(");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" < ");
+            builder.push_bind(value.clone());
+            builder.push(" OR (");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" = ");
+            builder.push_bind(value.clone());
+            builder.push(" AND ");
+            builder.push(sort.tie_sql);
+            builder.push(" > ");
+            builder.push_bind(bound.id);
+            builder.push("))");
+        }
+        (SortValue::Uuid(value), descending, _) => {
+            push_ordered_after(builder, sort, *value, bound.id, descending);
+        }
+        (SortValue::Timestamp(value), descending, _) => {
+            push_ordered_after(builder, sort, *value, bound.id, descending);
+        }
+        (SortValue::Text(None), _, false) => {
+            builder.push("FALSE");
+        }
+    }
+}
+
+fn push_before(builder: &mut QueryBuilder<Postgres>, sort: &SortSpec, bound: &CursorBound) {
+    match (&bound.sort_value, sort.descending, sort.nullable) {
+        (SortValue::Text(None), false, true) => {
+            builder.push("(");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" IS NOT NULL OR (");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" IS NULL AND ");
+            builder.push(sort.tie_sql);
+            builder.push(" < ");
+            builder.push_bind(bound.id);
+            builder.push("))");
+        }
+        (SortValue::Text(None), true, true) => {
+            builder.push(sort.column_sql.as_str());
+            builder.push(" IS NULL AND ");
+            builder.push(sort.tie_sql);
+            builder.push(" < ");
+            builder.push_bind(bound.id);
+        }
+        (SortValue::Text(Some(value)), false, _) => {
+            builder.push("(");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" < ");
+            builder.push_bind(value.clone());
+            builder.push(" OR (");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" = ");
+            builder.push_bind(value.clone());
+            builder.push(" AND ");
+            builder.push(sort.tie_sql);
+            builder.push(" < ");
+            builder.push_bind(bound.id);
+            builder.push("))");
+        }
+        (SortValue::Text(Some(value)), true, nullable) => {
+            builder.push("(");
+            if nullable {
+                builder.push(sort.column_sql.as_str());
+                builder.push(" IS NULL OR ");
+            }
+            builder.push(sort.column_sql.as_str());
+            builder.push(" > ");
+            builder.push_bind(value.clone());
+            builder.push(" OR (");
+            builder.push(sort.column_sql.as_str());
+            builder.push(" = ");
+            builder.push_bind(value.clone());
+            builder.push(" AND ");
+            builder.push(sort.tie_sql);
+            builder.push(" < ");
+            builder.push_bind(bound.id);
+            builder.push("))");
+        }
+        (SortValue::Uuid(value), descending, _) => {
+            push_ordered_before(builder, sort, *value, bound.id, descending);
+        }
+        (SortValue::Timestamp(value), descending, _) => {
+            push_ordered_before(builder, sort, *value, bound.id, descending);
+        }
+        (SortValue::Text(None), _, false) => {
+            builder.push("FALSE");
+        }
+    }
+}
+
+fn push_ordered_after<T>(
+    builder: &mut QueryBuilder<Postgres>,
+    sort: &SortSpec,
+    value: T,
+    id: uuid::Uuid,
+    descending: bool,
+) where
+    T: for<'q> sqlx::Encode<'q, Postgres> + sqlx::Type<Postgres> + Clone + Send,
+{
+    builder.push("(");
+    builder.push(sort.column_sql.as_str());
+    builder.push(if descending { " < " } else { " > " });
+    builder.push_bind(value.clone());
+    builder.push(" OR (");
+    builder.push(sort.column_sql.as_str());
+    builder.push(" = ");
+    builder.push_bind(value);
+    builder.push(" AND ");
+    builder.push(sort.tie_sql);
+    builder.push(" > ");
+    builder.push_bind(id);
+    builder.push("))");
+}
+
+fn push_ordered_before<T>(
+    builder: &mut QueryBuilder<Postgres>,
+    sort: &SortSpec,
+    value: T,
+    id: uuid::Uuid,
+    descending: bool,
+) where
+    T: for<'q> sqlx::Encode<'q, Postgres> + sqlx::Type<Postgres> + Clone + Send,
+{
+    builder.push("(");
+    builder.push(sort.column_sql.as_str());
+    builder.push(if descending { " > " } else { " < " });
+    builder.push_bind(value.clone());
+    builder.push(" OR (");
+    builder.push(sort.column_sql.as_str());
+    builder.push(" = ");
+    builder.push_bind(value);
+    builder.push(" AND ");
+    builder.push(sort.tie_sql);
+    builder.push(" < ");
+    builder.push_bind(id);
+    builder.push("))");
 }
 
 pub fn is_unique_violation(err: &sqlx::Error) -> bool {

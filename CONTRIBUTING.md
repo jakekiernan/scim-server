@@ -5,7 +5,7 @@ Issues and pull requests should stay within scope: a SCIM 2.0 service provider f
 ## Ground rules
 
 - Use synthetic data only. Do not add employer names, tenants, configs, or production identities.
-- Keep the public API SCIM 2.0 compatible with RFC 7643 and RFC 7644, including the documented Okta and Entra ID PATCH dialects.
+- Keep the public API SCIM 2.0 compatible with RFC 7643, RFC 7644, and RFC 9865 cursor pagination, including the documented Okta and Entra ID PATCH dialects.
 - Do not log tokens, passwords, query strings, or directory attributes.
 - Add or update tests for behavior changes, including negative cases.
 

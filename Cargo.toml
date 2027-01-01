@@ -18,6 +18,7 @@ name = "scim-server"
 path = "src/main.rs"
 
 [dependencies]
+aes-gcm = { version = "0.10", features = ["std"] }
 anyhow = "1"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["macros"] }
