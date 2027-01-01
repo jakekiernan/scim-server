@@ -292,6 +292,27 @@ pub fn list_response(resources: Vec<Value>, total: i64, start_index: i64) -> Val
     })
 }
 
+pub fn cursor_list_response(
+    resources: Vec<Value>,
+    total: i64,
+    next_cursor: Option<String>,
+    previous_cursor: Option<String>,
+) -> Value {
+    let mut body = json!({
+        "schemas": [LIST_SCHEMA],
+        "totalResults": total,
+        "itemsPerPage": resources.len(),
+        "Resources": resources,
+    });
+    if let Some(next_cursor) = next_cursor {
+        body["nextCursor"] = json!(next_cursor);
+    }
+    if let Some(previous_cursor) = previous_cursor {
+        body["previousCursor"] = json!(previous_cursor);
+    }
+    body
+}
+
 pub fn parse_user_write(value: Value, config: &Config) -> AppResult<UserWrite> {
     let value = canonicalize_user_resource(value)?;
     let obj = value
@@ -913,6 +934,7 @@ mod tests {
             max_start_index: 1_000_000,
             statement_timeout_ms: 5_000,
             request_timeout_secs: 30,
+            cursor_timeout_secs: 3_600,
         }
     }
 

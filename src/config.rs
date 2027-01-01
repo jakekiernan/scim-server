@@ -21,6 +21,7 @@ pub struct Config {
     pub max_start_index: i64,
     pub statement_timeout_ms: u64,
     pub request_timeout_secs: u64,
+    pub cursor_timeout_secs: i64,
 }
 
 impl fmt::Debug for Config {
@@ -45,6 +46,7 @@ impl fmt::Debug for Config {
             .field("max_start_index", &self.max_start_index)
             .field("statement_timeout_ms", &self.statement_timeout_ms)
             .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("cursor_timeout_secs", &self.cursor_timeout_secs)
             .finish()
     }
 }
@@ -89,6 +91,7 @@ impl Config {
             max_start_index: parse_i64("SCIM_MAX_START_INDEX", 1_000_000)?,
             statement_timeout_ms: parse_u64("SCIM_STATEMENT_TIMEOUT_MS", 5_000)?,
             request_timeout_secs: parse_u64("SCIM_REQUEST_TIMEOUT_SECS", 30)?,
+            cursor_timeout_secs: parse_i64("SCIM_CURSOR_TIMEOUT_SECS", 3_600)?,
         };
         config.validate()?;
         Ok(config)
@@ -112,6 +115,9 @@ impl Config {
         }
         if self.statement_timeout_ms < 100 || self.request_timeout_secs < 1 {
             bail!("timeouts are too small");
+        }
+        if self.cursor_timeout_secs < 1 || self.cursor_timeout_secs > 86_400 {
+            bail!("SCIM_CURSOR_TIMEOUT_SECS must be between 1 and 86400");
         }
         Ok(())
     }
@@ -174,6 +180,7 @@ mod tests {
             max_start_index: 1_000_000,
             statement_timeout_ms: 5_000,
             request_timeout_secs: 30,
+            cursor_timeout_secs: 3_600,
         }
     }
 

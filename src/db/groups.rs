@@ -5,9 +5,10 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{is_unique_violation, push_filter};
+use super::{is_unique_violation, push_filter, push_seek, push_where_filter};
 use crate::error::{AppError, AppResult};
-use crate::scim::filter::CompiledFilter;
+use crate::scim::cursor::{CursorBound, CursorDirection};
+use crate::scim::filter::{CompiledFilter, SortSpec};
 use crate::scim::normalize;
 use crate::scim::resource::{GroupRecord, GroupWrite, Member};
 
@@ -42,36 +43,77 @@ pub async fn get(pool: &PgPool, id: Uuid) -> AppResult<Option<GroupRecord>> {
 pub async fn list(
     pool: &PgPool,
     filter: Option<&CompiledFilter>,
-    sort_sql: &str,
+    sort: &SortSpec,
     start_index: i64,
     count: i64,
 ) -> AppResult<(Vec<GroupRecord>, i64)> {
-    let mut count_builder = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM groups g");
-    push_filter(&mut count_builder, filter);
-    let total = count_builder
-        .build_query_as::<(i64,)>()
-        .fetch_one(pool)
-        .await?
-        .0;
+    let total = count_groups(pool, filter).await?;
 
     if count == 0 {
         return Ok((Vec::new(), total));
     }
 
     let offset = (start_index - 1).max(0);
+    let rows = fetch_group_rows(pool, filter, sort, None, offset, count).await?;
+    let groups = hydrate_many(pool, rows).await?;
+    Ok((groups, total))
+}
+
+pub async fn list_seek(
+    pool: &PgPool,
+    filter: Option<&CompiledFilter>,
+    sort: &SortSpec,
+    bound: Option<&CursorBound>,
+    count: i64,
+) -> AppResult<(Vec<GroupRecord>, i64)> {
+    let total = count_groups(pool, filter).await?;
+    if count == 0 {
+        return Ok((Vec::new(), total));
+    }
+    let mut rows = fetch_group_rows(pool, filter, sort, bound, 0, count + 1).await?;
+    if bound.is_some_and(|value| value.direction == CursorDirection::Previous) {
+        rows.reverse();
+    }
+    let groups = hydrate_many(pool, rows).await?;
+    Ok((groups, total))
+}
+
+async fn count_groups(pool: &PgPool, filter: Option<&CompiledFilter>) -> AppResult<i64> {
+    let mut count_builder = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM groups g");
+    push_filter(&mut count_builder, filter);
+    Ok(count_builder
+        .build_query_as::<(i64,)>()
+        .fetch_one(pool)
+        .await?
+        .0)
+}
+
+async fn fetch_group_rows(
+    pool: &PgPool,
+    filter: Option<&CompiledFilter>,
+    sort: &SortSpec,
+    bound: Option<&CursorBound>,
+    offset: i64,
+    count: i64,
+) -> AppResult<Vec<GroupRow>> {
     let mut builder = QueryBuilder::<Postgres>::new(
         "SELECT id, external_id, display_name, extra, version, created_at, updated_at FROM groups g",
     );
-    push_filter(&mut builder, filter);
+    let has_where = push_where_filter(&mut builder, filter);
+    let reverse = bound.is_some_and(|value| value.direction == CursorDirection::Previous);
+    if let Some(bound) = bound {
+        let after = bound.direction == CursorDirection::Next;
+        push_seek(&mut builder, sort, bound, after, has_where);
+    }
     builder.push(" ORDER BY ");
-    builder.push(sort_sql);
-    builder.push(" OFFSET ");
-    builder.push_bind(offset);
+    builder.push(sort.order_sql(reverse));
+    if bound.is_none() {
+        builder.push(" OFFSET ");
+        builder.push_bind(offset);
+    }
     builder.push(" LIMIT ");
     builder.push_bind(count);
-    let rows = builder.build_query_as::<GroupRow>().fetch_all(pool).await?;
-    let groups = hydrate_many(pool, rows).await?;
-    Ok((groups, total))
+    Ok(builder.build_query_as::<GroupRow>().fetch_all(pool).await?)
 }
 
 pub async fn insert(pool: &PgPool, write: &GroupWrite) -> AppResult<GroupRecord> {
