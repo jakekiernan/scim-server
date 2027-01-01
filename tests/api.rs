@@ -1,0 +1,548 @@
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use reqwest::{Client, StatusCode};
+use scim_server::auth::generate_token;
+use scim_server::config::Config;
+use scim_server::db::{self, tokens};
+use scim_server::http::AppState;
+use scim_server::scim::{GROUP_SCHEMA, PATCH_SCHEMA, USER_SCHEMA};
+use serde_json::{json, Value};
+use tokio::sync::Mutex;
+
+static TEST_LOCK: Mutex<()> = Mutex::const_new(());
+
+struct TestApp {
+    base: String,
+    token: String,
+    client: Client,
+    pool: sqlx::PgPool,
+}
+
+impl TestApp {
+    async fn start() -> Self {
+        let database_url = std::env::var("DATABASE_URL").expect(
+            "DATABASE_URL must be set for integration tests (postgres://scim:scim@localhost:5432/scim)",
+        );
+        let pool = db::connect(&database_url).await.expect("connect postgres");
+        db::migrate(&pool).await.expect("migrate");
+        sqlx::query("TRUNCATE group_members, groups, users, api_tokens CASCADE")
+            .execute(&pool)
+            .await
+            .expect("truncate");
+
+        let pepper = "integration-test-pepper".to_string();
+        let issued = generate_token("integration", &pepper).expect("token");
+        tokens::insert(&pool, &issued).await.expect("insert token");
+
+        let config = Config {
+            database_url,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            base_url: "http://localhost:8080".into(),
+            token_pepper: pepper,
+            bootstrap_token: None,
+            max_page_size: 200,
+            default_page_size: 100,
+            max_body_bytes: 1_048_576,
+            max_filter_len: 8_192,
+            max_patch_ops: 100,
+            max_string_len: 1_024,
+            max_multivalue: 100,
+        };
+        let state = AppState {
+            pool: pool.clone(),
+            config: Arc::new(config),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr: SocketAddr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, scim_server::app(state))
+                .await
+                .expect("serve");
+        });
+
+        Self {
+            base: format!("http://{addr}"),
+            token: issued.raw,
+            client: Client::new(),
+            pool,
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    async fn send(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> reqwest::Response {
+        let mut request = self
+            .client
+            .request(method, self.url(path))
+            .bearer_auth(&self.token)
+            .header("Accept", "application/scim+json");
+        if let Some(body) = body {
+            request = request
+                .header("Content-Type", "application/scim+json")
+                .json(&body);
+        }
+        request.send().await.expect("request")
+    }
+}
+
+fn sample_user(user_name: &str) -> Value {
+    json!({
+        "schemas": [USER_SCHEMA],
+        "userName": user_name,
+        "externalId": format!("ext-{user_name}"),
+        "name": { "givenName": "Ada", "familyName": "Lovelace" },
+        "displayName": "Ada Lovelace",
+        "emails": [{ "value": user_name, "type": "work", "primary": true }],
+        "active": true
+    })
+}
+
+#[tokio::test]
+async fn health_and_auth() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+
+    let health = app.client.get(app.url("/healthz")).send().await.unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    let unauth = app
+        .client
+        .get(app.url("/scim/v2/Users"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+    let body: Value = unauth.json().await.unwrap();
+    assert_eq!(body["status"], "401");
+    assert_eq!(
+        body["schemas"][0],
+        "urn:ietf:params:scim:api:messages:2.0:Error"
+    );
+}
+
+#[tokio::test]
+async fn discovery_endpoints() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+
+    let spc = app
+        .send(reqwest::Method::GET, "/scim/v2/ServiceProviderConfig", None)
+        .await;
+    assert_eq!(spc.status(), StatusCode::OK);
+    assert_eq!(
+        spc.headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/scim+json")
+    );
+    let body: Value = spc.json().await.unwrap();
+    assert_eq!(body["patch"]["supported"], true);
+    assert_eq!(body["filter"]["supported"], true);
+    assert_eq!(body["bulk"]["supported"], false);
+
+    let schemas = app
+        .send(reqwest::Method::GET, "/scim/v2/Schemas", None)
+        .await;
+    let body: Value = schemas.json().await.unwrap();
+    assert_eq!(body["totalResults"], 3);
+
+    let types = app
+        .send(reqwest::Method::GET, "/scim/v2/ResourceTypes", None)
+        .await;
+    let body: Value = types.json().await.unwrap();
+    assert_eq!(body["totalResults"], 2);
+}
+
+#[tokio::test]
+async fn user_crud_filter_patch_and_etags() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+
+    let created = app
+        .send(
+            reqwest::Method::POST,
+            "/scim/v2/Users",
+            Some(sample_user("ada.lovelace@example.test")),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert!(created.headers().get("location").is_some());
+    let etag = created
+        .headers()
+        .get("etag")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let user: Value = created.json().await.unwrap();
+    let id = user["id"].as_str().unwrap().to_string();
+    assert_eq!(user["userName"], "ada.lovelace@example.test");
+    assert!(user.get("password").is_none());
+    assert_eq!(user["meta"]["version"], etag);
+
+    let duplicate = app
+        .send(
+            reqwest::Method::POST,
+            "/scim/v2/Users",
+            Some(sample_user("ADA.LOVELACE@example.test")),
+        )
+        .await;
+    assert_eq!(duplicate.status(), StatusCode::CONFLICT);
+    let body: Value = duplicate.json().await.unwrap();
+    assert_eq!(body["scimType"], "uniqueness");
+
+    let filtered = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=userName%20eq%20%22ada.lovelace@example.test%22",
+            None,
+        )
+        .await;
+    let body: Value = filtered.json().await.unwrap();
+    assert_eq!(body["totalResults"], 1);
+
+    let case_filter = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=userName%20eq%20%22ADA.LOVELACE@EXAMPLE.TEST%22",
+            None,
+        )
+        .await;
+    let body: Value = case_filter.json().await.unwrap();
+    assert_eq!(body["totalResults"], 1);
+
+    let contains = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=displayName%20co%20%22Love%22",
+            None,
+        )
+        .await;
+    let body: Value = contains.json().await.unwrap();
+    assert_eq!(body["totalResults"], 1);
+
+    let starts = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=userName%20sw%20%22ada%22",
+            None,
+        )
+        .await;
+    let body: Value = starts.json().await.unwrap();
+    assert_eq!(body["totalResults"], 1);
+
+    let present = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=title%20pr",
+            None,
+        )
+        .await;
+    let body: Value = present.json().await.unwrap();
+    assert_eq!(body["totalResults"], 0);
+
+    let and_or = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=active%20eq%20true%20and%20userName%20sw%20%22ada%22",
+            None,
+        )
+        .await;
+    let body: Value = and_or.json().await.unwrap();
+    assert_eq!(body["totalResults"], 1);
+
+    let not_modified = app
+        .client
+        .get(app.url(&format!("/scim/v2/Users/{id}")))
+        .bearer_auth(&app.token)
+        .header("If-None-Match", &etag)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+
+    let stale = app
+        .client
+        .patch(app.url(&format!("/scim/v2/Users/{id}")))
+        .bearer_auth(&app.token)
+        .header("If-Match", "W/\"99\"")
+        .header("Content-Type", "application/scim+json")
+        .json(&json!({
+            "schemas": [PATCH_SCHEMA],
+            "Operations": [{ "op": "replace", "path": "title", "value": "Mathematician" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+
+    let okta_patch = app
+        .send(
+            reqwest::Method::PATCH,
+            &format!("/scim/v2/Users/{id}"),
+            Some(json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{ "op": "replace", "value": { "active": false } }]
+            })),
+        )
+        .await;
+    assert_eq!(okta_patch.status(), StatusCode::OK);
+    let patched: Value = okta_patch.json().await.unwrap();
+    assert_eq!(patched["active"], false);
+
+    let still_there = app
+        .send(reqwest::Method::GET, &format!("/scim/v2/Users/{id}"), None)
+        .await;
+    assert_eq!(still_there.status(), StatusCode::OK);
+    let body: Value = still_there.json().await.unwrap();
+    assert_eq!(body["active"], false);
+
+    let entra_patch = app
+        .send(
+            reqwest::Method::PATCH,
+            &format!("/scim/v2/Users/{id}"),
+            Some(json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{ "op": "Replace", "path": "active", "value": "True" }]
+            })),
+        )
+        .await;
+    let body: Value = entra_patch.json().await.unwrap();
+    assert_eq!(body["active"], true);
+
+    let replaced = app
+        .send(
+            reqwest::Method::PUT,
+            &format!("/scim/v2/Users/{id}"),
+            Some(json!({
+                "schemas": [USER_SCHEMA],
+                "userName": "ada.lovelace@example.test",
+                "displayName": "Ada King",
+                "active": true
+            })),
+        )
+        .await;
+    assert_eq!(replaced.status(), StatusCode::OK);
+    let body: Value = replaced.json().await.unwrap();
+    assert_eq!(body["displayName"], "Ada King");
+
+    let deleted = app
+        .send(
+            reqwest::Method::DELETE,
+            &format!("/scim/v2/Users/{id}"),
+            None,
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+
+    let missing = app
+        .send(reqwest::Method::GET, &format!("/scim/v2/Users/{id}"), None)
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn pagination_and_sorting() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+
+    for name in ["cara@example.test", "ada@example.test", "bea@example.test"] {
+        let response = app
+            .send(
+                reqwest::Method::POST,
+                "/scim/v2/Users",
+                Some(sample_user(name)),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+    }
+
+    let page = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?startIndex=2&count=1&sortBy=userName&sortOrder=ascending",
+            None,
+        )
+        .await;
+    let body: Value = page.json().await.unwrap();
+    assert_eq!(body["totalResults"], 3);
+    assert_eq!(body["itemsPerPage"], 1);
+    assert_eq!(body["startIndex"], 2);
+    assert_eq!(body["Resources"][0]["userName"], "bea@example.test");
+}
+
+#[tokio::test]
+async fn groups_membership_and_entra_remove() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+
+    let user_a = app
+        .send(
+            reqwest::Method::POST,
+            "/scim/v2/Users",
+            Some(sample_user("grace.hopper@example.test")),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let user_b = app
+        .send(
+            reqwest::Method::POST,
+            "/scim/v2/Users",
+            Some(sample_user("alan.turing@example.test")),
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    let id_a = user_a["id"].as_str().unwrap().to_string();
+    let id_b = user_b["id"].as_str().unwrap().to_string();
+
+    let created = app
+        .send(
+            reqwest::Method::POST,
+            "/scim/v2/Groups",
+            Some(json!({
+                "schemas": [
+                    GROUP_SCHEMA,
+                    "http://schemas.microsoft.com/2006/11/ResourceManagement/ADSCIM/2.0/Group"
+                ],
+                "displayName": "Engineering",
+                "members": [{ "value": id_a }, { "value": id_b }]
+            })),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let group: Value = created.json().await.unwrap();
+    let group_id = group["id"].as_str().unwrap().to_string();
+    assert_eq!(group["members"].as_array().unwrap().len(), 2);
+
+    let entra_remove = app
+        .send(
+            reqwest::Method::PATCH,
+            &format!("/scim/v2/Groups/{group_id}"),
+            Some(json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{
+                    "op": "Remove",
+                    "path": "members",
+                    "value": [{ "value": id_a }]
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(entra_remove.status(), StatusCode::OK);
+    let group: Value = entra_remove.json().await.unwrap();
+    let members = group["members"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["value"], id_b);
+
+    let okta_remove = app
+        .send(
+            reqwest::Method::PATCH,
+            &format!("/scim/v2/Groups/{group_id}"),
+            Some(json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{
+                    "op": "remove",
+                    "path": format!("members[value eq \"{id_b}\"]")
+                }]
+            })),
+        )
+        .await;
+    let group: Value = okta_remove.json().await.unwrap();
+    assert_eq!(group["members"].as_array().unwrap().len(), 0);
+
+    let add = app
+        .send(
+            reqwest::Method::PATCH,
+            &format!("/scim/v2/Groups/{group_id}"),
+            Some(json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{
+                    "op": "add",
+                    "path": "members",
+                    "value": [{ "value": id_a, "display": "Grace Hopper" }]
+                }]
+            })),
+        )
+        .await;
+    let group: Value = add.json().await.unwrap();
+    assert_eq!(group["members"].as_array().unwrap().len(), 1);
+
+    let sparse = app
+        .send(
+            reqwest::Method::GET,
+            &format!("/scim/v2/Groups/{group_id}?excludedAttributes=members"),
+            None,
+        )
+        .await;
+    let group: Value = sparse.json().await.unwrap();
+    assert!(group.get("members").is_none());
+
+    let filtered = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Groups?filter=displayName%20eq%20%22Engineering%22",
+            None,
+        )
+        .await;
+    let body: Value = filtered.json().await.unwrap();
+    assert_eq!(body["totalResults"], 1);
+
+    let user = app
+        .send(
+            reqwest::Method::GET,
+            &format!("/scim/v2/Users/{id_a}"),
+            None,
+        )
+        .await
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(user["groups"][0]["display"], "Engineering");
+}
+
+#[tokio::test]
+async fn revoked_token_is_rejected() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+    let record = tokens::find_by_hash(
+        &app.pool,
+        &scim_server::auth::hash_token(&app.token, "integration-test-pepper").unwrap(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tokens::revoke(&app.pool, record.id).await.unwrap();
+
+    let response = app.send(reqwest::Method::GET, "/scim/v2/Users", None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn invalid_filter_returns_scim_error() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+    let response = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=password%20eq%20%22nope%22",
+            None,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["scimType"], "invalidFilter");
+}
