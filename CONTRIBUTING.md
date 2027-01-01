@@ -1,6 +1,6 @@
 # Contributing
 
-This is a personal portfolio repository. Issues and pull requests are welcome if they stay within the project scope: a SCIM 2.0 service provider for Users and Groups.
+Issues and pull requests should stay within scope: a SCIM 2.0 service provider for Users and Groups.
 
 ## Ground rules
 

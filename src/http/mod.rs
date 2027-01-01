@@ -25,11 +25,6 @@ pub struct AppState {
     pub config: Arc<Config>,
 }
 
-#[derive(Clone, Debug)]
-pub struct AuthContext {
-    pub token_id: Uuid,
-}
-
 pub fn router(state: AppState) -> Router {
     let max_body = state.config.max_body_bytes;
     let scim = Router::new()
@@ -138,13 +133,12 @@ async fn access_log(request: Request, next: Next) -> Response {
     response
 }
 
-async fn require_auth(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+async fn require_auth(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let header = request
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
     let Some(token) = extract_bearer(header) else {
-        let _ = hashes_equal(&dummy_hash(), &dummy_hash());
         return unauthorized();
     };
     let hash = match hash_token(token, &state.config.token_pepper) {
@@ -158,9 +152,6 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
             if let Err(err) = tokens::touch(&state.pool, record.id).await {
                 tracing::warn!(error = %err, token_id = %record.id, "failed to update token last_used_at");
             }
-            request.extensions_mut().insert(AuthContext {
-                token_id: record.id,
-            });
             next.run(request).await
         }
         Ok(Some(record)) => {

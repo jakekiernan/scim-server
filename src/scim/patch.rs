@@ -251,8 +251,8 @@ fn remove_path(
         ));
     }
 
-    // Entra ID sends Remove members with a value array and no path filter.
-    // A literal RFC reading would wipe the group; remove only the listed members.
+    // RFC 7644 §3.5.2: remove with no filter clears the attribute. Entra ID
+    // sends a value array instead; honor that so a single leave does not empty the group.
     if kind == PatchResource::Group
         && parsed.attr.eq_ignore_ascii_case("members")
         && parsed.filter.is_none()
@@ -530,7 +530,6 @@ fn canonical_attr(name: &str) -> String {
             if name.contains(':') {
                 name.to_string()
             } else {
-                // Preserve canonical camelCase when we know it; otherwise keep original.
                 match other {
                     "name" | "title" | "locale" | "timezone" | "active" | "emails" | "ims"
                     | "photos" | "addresses" | "groups" | "entitlements" | "roles" | "members"

@@ -23,7 +23,7 @@ This is a portfolio project. Documentation and tests use synthetic identities on
   PostgreSQL  (users, groups, memberships, hashed tokens)
 ```
 
-The process is stateless. Durable state lives in Postgres. Health checks are unauthenticated; every `/scim/v2` route requires a valid token.
+The process is stateless. Health checks need no token; every `/scim/v2` route does.
 
 ## Features
 
@@ -36,8 +36,6 @@ The process is stateless. Durable state lives in Postgres. Health checks are una
 - Bearer-token auth with HMAC-SHA-256 hashes and a server pepper
 - Structured JSON logs that omit tokens, query strings, and resource attributes
 - PostgreSQL persistence with sqlx migrations
-
-The process speaks HTTP. Terminate TLS in front of it before exposing a provisioning endpoint.
 
 ## Quickstart with Docker Compose
 
@@ -202,13 +200,7 @@ scim-server token revoke --id <uuid>
 
 ## Security notes
 
-- Bearer tokens are 256-bit random values. They are stored as `HMAC-SHA-256(pepper, token)`. A database dump without the pepper is not enough to authenticate.
-- Missing, unknown, and revoked tokens all return the same 401 body.
-- The optional SCIM `password` attribute is hashed with Argon2id and never returned.
-- Logs record request id, method, route, status, and latency. They do not record `Authorization`, query strings, or payloads, because those carry directory PII.
-- Filter SQL is compiled through an attribute allow-list and bound parameters.
-- Rotate a leaked token by minting a replacement, updating the IdP, then revoking the old token id.
-- Put rate limits and TLS on the reverse proxy. This process does not terminate TLS.
+Tokens are stored as `HMAC-SHA-256(pepper, token)`. Logs omit `Authorization`, query strings, and payloads. TLS and rate limits belong on the reverse proxy. Details and tradeoffs are in [SECURITY.md](SECURITY.md).
 
 ## Tests
 
@@ -219,7 +211,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets
 ```
 
-Integration tests in `tests/api.rs` start the HTTP server and exercise the SCIM endpoints against Postgres, including negative authentication, payload, and injection cases.
+`tests/api.rs` starts the HTTP server and hits the SCIM endpoints against Postgres.
 
 ## Deferred
 

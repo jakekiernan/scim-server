@@ -292,11 +292,7 @@ pub fn list_response(resources: Vec<Value>, total: i64, start_index: i64) -> Val
     })
 }
 
-pub fn parse_user_write(
-    value: Value,
-    config: &Config,
-    require_username: bool,
-) -> AppResult<UserWrite> {
+pub fn parse_user_write(value: Value, config: &Config) -> AppResult<UserWrite> {
     let obj = value
         .as_object()
         .ok_or_else(|| AppError::invalid_syntax("User payload must be a JSON object"))?;
@@ -320,13 +316,12 @@ pub fn parse_user_write(
         Some(_) => {
             return Err(AppError::invalid_value("userName must not be empty"));
         }
-        None if require_username => {
+        None => {
             return Err(AppError::bad_request(
                 ScimType::InvalidValue,
                 "userName is required",
             ));
         }
-        None => String::new(),
     };
     check_len("userName", &user_name, 256.min(config.max_string_len))?;
 
@@ -415,11 +410,7 @@ pub fn parse_user_write(
     })
 }
 
-pub fn parse_group_write(
-    value: Value,
-    config: &Config,
-    require_display_name: bool,
-) -> AppResult<GroupWrite> {
+pub fn parse_group_write(value: Value, config: &Config) -> AppResult<GroupWrite> {
     let obj = value
         .as_object()
         .ok_or_else(|| AppError::invalid_syntax("Group payload must be a JSON object"))?;
@@ -444,10 +435,7 @@ pub fn parse_group_write(
     let display_name = match obj.get("displayName").and_then(Value::as_str) {
         Some(value) if !value.trim().is_empty() => value.trim().to_string(),
         Some(_) => return Err(AppError::invalid_value("displayName must not be empty")),
-        None if require_display_name => {
-            return Err(AppError::invalid_value("displayName is required"));
-        }
-        None => String::new(),
+        None => return Err(AppError::invalid_value("displayName is required")),
     };
     check_len("displayName", &display_name, config.max_string_len)?;
 

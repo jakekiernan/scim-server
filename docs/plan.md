@@ -1,6 +1,6 @@
 # SCIM 2.0 service provider — implementation plan
 
-This document is the design for a production-quality SCIM 2.0 server that an identity provider such as Okta or Microsoft Entra ID can provision users and groups into. It is written before the code so scope, security tradeoffs, and test strategy stay explicit.
+Design for a SCIM 2.0 server that Okta or Entra ID can provision users and groups into. Written before the code so scope and tradeoffs stay explicit.
 
 All example identities in this repository are synthetic (`*.example` addresses, generated UUIDs, placeholder tokens). No employer systems, tenants, or data are used.
 
@@ -335,7 +335,7 @@ After deploy, an operator can point an Okta or Entra provisioning app at the ser
 | Single privilege level | Matches IdP provisioning apps. | A leaked token is full directory access. Treat tokens like production credentials. |
 | Honor Entra's non-compliant member remove | Prevents accidental group wipe. | Slightly diverges from a literal RFC `remove` with no filter. Documented; RFC-compliant filtered removes still work. |
 | Coerce `"True"` / `"False"` strings | Entra deactivation actually deactivates. | Slightly looser than strict JSON boolean typing. Other strings are rejected. |
-| Allow writes without `If-Match` | IdPs do not send it. | Lost updates are possible if two writers race. Version still increments; clients that send `If-Match` are protected. |
+| Allow writes without `If-Match` | IdPs do not send it. | Writes still compare against the version read at request start, so a concurrent update returns 412. |
 | Store unknown attributes | IdP custom mappings survive GET/PUT. | Larger rows; values are still size-limited. |
 | HTTP in-process | Simple container. | Operator must provide TLS. README states this. |
 | No in-process global rate limit | Avoids a false sense of safety in multi-replica deploys. | Put rate limits on the reverse proxy. |

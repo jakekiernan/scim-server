@@ -3,9 +3,9 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::is_unique_violation;
+use super::{is_unique_violation, push_filter};
 use crate::error::{AppError, AppResult};
-use crate::scim::filter::{CompiledFilter, SqlValue};
+use crate::scim::filter::CompiledFilter;
 use crate::scim::normalize;
 use crate::scim::resource::{hash_password_async, GroupRef, UserRecord, UserWrite};
 
@@ -68,7 +68,7 @@ pub async fn list(
     count: i64,
 ) -> AppResult<(Vec<UserRecord>, i64)> {
     let mut count_builder = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM users u");
-    push_where(&mut count_builder, filter);
+    push_filter(&mut count_builder, filter);
     let total = count_builder
         .build_query_as::<(i64,)>()
         .fetch_one(pool)
@@ -101,7 +101,7 @@ async fn fetch_user_rows(
         FROM users u
         "#,
     );
-    push_where(&mut builder, filter);
+    push_filter(&mut builder, filter);
     builder.push(" ORDER BY ");
     builder.push(sort_sql);
     builder.push(" OFFSET ");
@@ -111,41 +111,6 @@ async fn fetch_user_rows(
     let query = builder.build_query_as::<UserRow>();
     let rows = query.fetch_all(pool).await?;
     Ok(rows)
-}
-
-fn push_where(builder: &mut QueryBuilder<Postgres>, filter: Option<&CompiledFilter>) {
-    if let Some(filter) = filter {
-        builder.push(" WHERE ");
-        push_sql_with_binds(builder, filter);
-    }
-}
-
-fn push_sql_with_binds(builder: &mut QueryBuilder<Postgres>, filter: &CompiledFilter) {
-    let mut remaining = filter.sql.as_str();
-    while let Some(pos) = remaining.find('$') {
-        builder.push(&remaining[..pos]);
-        let after = &remaining[pos + 1..];
-        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
-        let number: usize = after[..digits].parse().unwrap_or(0);
-        if number == 0 || number > filter.binds.len() {
-            builder.push("$");
-            remaining = after;
-            continue;
-        }
-        match &filter.binds[number - 1] {
-            SqlValue::Text(value) => {
-                builder.push_bind(value.clone());
-            }
-            SqlValue::Bool(value) => {
-                builder.push_bind(*value);
-            }
-            SqlValue::Uuid(value) => {
-                builder.push_bind(*value);
-            }
-        }
-        remaining = &after[digits..];
-    }
-    builder.push(remaining);
 }
 
 pub async fn insert(pool: &PgPool, write: &UserWrite) -> AppResult<UserRecord> {

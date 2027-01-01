@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-This repository is a portfolio SCIM 2.0 service provider. Security fixes land on `main`.
+Security fixes land on `main`.
 
 ## Reporting a vulnerability
 

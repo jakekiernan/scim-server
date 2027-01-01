@@ -85,12 +85,7 @@ pub fn extract_bearer(header: Option<&str>) -> Option<&str> {
     }
 }
 
-pub fn looks_like_token(token: &str) -> bool {
-    token.starts_with(TOKEN_PREFIX) && token.len() >= TOKEN_PREFIX.len() + 32
-}
-
-/// Constant-time dummy hash used when no token row is found, so missing and
-/// unknown tokens take a similar compare path after the HMAC.
+/// Used on a token miss so the compare path still runs after HMAC.
 pub fn dummy_hash() -> [u8; 32] {
     [0u8; 32]
 }
@@ -105,7 +100,6 @@ mod tests {
         let hashed = hash_token(&issued.raw, "pepper-pepper-pepper").unwrap();
         assert!(hashes_equal(&issued.hash, &hashed));
         assert!(issued.raw.starts_with(TOKEN_PREFIX));
-        assert!(looks_like_token(&issued.raw));
     }
 
     #[test]

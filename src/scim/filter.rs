@@ -302,7 +302,7 @@ impl Parser {
                 Ok(FilterValue::Null)
             }
             Some(Token::Ident(value)) => {
-                // Unquoted literals appear in some IdP filters.
+                // Some IdPs send unquoted filter values.
                 let value = value.clone();
                 self.pos += 1;
                 Ok(FilterValue::String(value))
@@ -968,10 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn compiles_contains_and_value_path() {
-        let filter = parse_filter(r#"emails[type eq "work"].value co "example.test""#, 8192);
-        // value path with trailing sub-attribute is parsed as a path, not a value filter
-        let _ = filter;
+    fn compiles_email_value_path() {
         let filter =
             parse_filter(r#"emails[type eq "work" and value co "example"]"#, 8192).unwrap();
         let compiled = compile_filter(&filter, ResourceKind::User).unwrap();

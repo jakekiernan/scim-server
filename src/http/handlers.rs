@@ -91,16 +91,12 @@ pub async fn get_resource_type(
     }
 }
 
-pub async fn list_users(State(state): State<AppState>, Query(query): Query<ListQuery>) -> Response {
-    match list_users_inner(&state, query).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn list_users_inner(state: &AppState, query: ListQuery) -> AppResult<Response> {
-    let (start_index, count) = pagination(&query, state);
-    let compiled = compile_optional_filter(query.filter.as_deref(), ResourceKind::User, state)?;
+pub async fn list_users(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+) -> AppResult<Response> {
+    let (start_index, count) = pagination(&query, &state);
+    let compiled = compile_optional_filter(query.filter.as_deref(), ResourceKind::User, &state)?;
     let sort = sort_sql(
         ResourceKind::User,
         query.sort_by.as_deref(),
@@ -125,31 +121,23 @@ async fn list_users_inner(state: &AppState, query: ListQuery) -> AppResult<Respo
     ))
 }
 
-pub async fn create_user(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    match create_user_inner(&state, body).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn create_user_inner(state: &AppState, body: Value) -> AppResult<Response> {
-    let write = parse_user_write(body, &state.config, true)?;
+pub async fn create_user(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> AppResult<Response> {
+    let write = parse_user_write(body, &state.config)?;
     let user = users::insert(&state.pool, &write).await?;
-    let etag = etag_for(user.version);
     let mut response = scim_json(
         StatusCode::CREATED,
         user_to_json(&user, &state.config),
-        Some(etag),
+        Some(etag_for(user.version)),
     );
-    if let Ok(location) = state
-        .config
-        .scim_location(&format!("/scim/v2/Users/{}", user.id))
-        .parse()
-    {
-        response
-            .headers_mut()
-            .insert(axum::http::header::LOCATION, location);
-    }
+    set_location(
+        &mut response,
+        &state
+            .config
+            .scim_location(&format!("/scim/v2/Users/{}", user.id)),
+    );
     tracing::info!(user_id = %user.id, "created user");
     Ok(response)
 }
@@ -159,25 +147,13 @@ pub async fn get_user(
     Path(id): Path<String>,
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
-) -> Response {
-    match get_user_inner(&state, &id, &headers, query).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn get_user_inner(
-    state: &AppState,
-    id: &str,
-    headers: &HeaderMap,
-    query: ListQuery,
 ) -> AppResult<Response> {
-    let id = parse_id(id)?;
+    let id = parse_id(&id)?;
     let user = users::get(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found("User not found"))?;
     let etag = etag_for(user.version);
-    check_if_none_match(headers, user.version, &etag)?;
+    check_if_none_match(&headers, user.version, &etag)?;
     let body = apply_sparse(
         user_to_json(&user, &state.config),
         query.attributes.as_deref(),
@@ -191,33 +167,14 @@ pub async fn replace_user(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Response {
-    match replace_user_inner(&state, &id, &headers, body).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn replace_user_inner(
-    state: &AppState,
-    id: &str,
-    headers: &HeaderMap,
-    body: Value,
 ) -> AppResult<Response> {
-    let id = parse_id(id)?;
-    if let Some(body_id) = body.get("id").and_then(Value::as_str) {
-        if body_id != id.to_string() {
-            return Err(AppError::bad_request(
-                crate::error::ScimType::Mutability,
-                "id is immutable",
-            ));
-        }
-    }
-    let write = parse_user_write(body, &state.config, true)?;
+    let id = parse_id(&id)?;
+    reject_mismatched_id(&body, id)?;
+    let write = parse_user_write(body, &state.config)?;
     let current = users::get(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found("User not found"))?;
-    let expected = parse_if_match(headers)?.unwrap_or(current.version);
+    let expected = parse_if_match(&headers)?.unwrap_or(current.version);
     let user = users::replace(&state.pool, id, &write, Some(expected)).await?;
     tracing::info!(user_id = %user.id, "replaced user");
     Ok(scim_json(
@@ -232,25 +189,12 @@ pub async fn patch_user(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Response {
-    match patch_user_inner(&state, &id, &headers, body).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn patch_user_inner(
-    state: &AppState,
-    id: &str,
-    headers: &HeaderMap,
-    body: Value,
 ) -> AppResult<Response> {
-    let id = parse_id(id)?;
+    let id = parse_id(&id)?;
     let current = users::get(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found("User not found"))?;
-    let expected = parse_if_match(headers)?;
-    if let Some(expected) = expected {
+    if let Some(expected) = parse_if_match(&headers)? {
         if expected != current.version {
             return Err(AppError::PreconditionFailed);
         }
@@ -258,17 +202,9 @@ async fn patch_user_inner(
     let request = parse_patch(body, state.config.max_patch_ops)?;
     let mut resource = user_to_json(&current, &state.config);
     apply_patch(&mut resource, &request, PatchResource::User)?;
-    if resource.get("userName").and_then(Value::as_str).is_none() {
-        if let Some(obj) = resource.as_object_mut() {
-            obj.insert("userName".into(), Value::String(current.user_name.clone()));
-        }
-    }
-    if resource.get("schemas").is_none() {
-        if let Some(obj) = resource.as_object_mut() {
-            obj.insert("schemas".into(), serde_json::json!([USER_SCHEMA]));
-        }
-    }
-    let write = parse_user_write(resource, &state.config, true)?;
+    restore_required(&mut resource, "userName", &current.user_name);
+    restore_schema(&mut resource, USER_SCHEMA);
+    let write = parse_user_write(resource, &state.config)?;
     let user = users::replace(&state.pool, id, &write, Some(current.version)).await?;
     tracing::info!(user_id = %user.id, "patched user");
     Ok(scim_json(
@@ -282,17 +218,9 @@ pub async fn delete_user(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Response {
-    match delete_user_inner(&state, &id, &headers).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn delete_user_inner(state: &AppState, id: &str, headers: &HeaderMap) -> AppResult<Response> {
-    let id = parse_id(id)?;
-    let expected = parse_if_match(headers)?;
-    users::delete(&state.pool, id, expected).await?;
+) -> AppResult<Response> {
+    let id = parse_id(&id)?;
+    users::delete(&state.pool, id, parse_if_match(&headers)?).await?;
     tracing::info!(user_id = %id, "deleted user");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -300,16 +228,9 @@ async fn delete_user_inner(state: &AppState, id: &str, headers: &HeaderMap) -> A
 pub async fn list_groups(
     State(state): State<AppState>,
     Query(query): Query<ListQuery>,
-) -> Response {
-    match list_groups_inner(&state, query).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn list_groups_inner(state: &AppState, query: ListQuery) -> AppResult<Response> {
-    let (start_index, count) = pagination(&query, state);
-    let compiled = compile_optional_filter(query.filter.as_deref(), ResourceKind::Group, state)?;
+) -> AppResult<Response> {
+    let (start_index, count) = pagination(&query, &state);
+    let compiled = compile_optional_filter(query.filter.as_deref(), ResourceKind::Group, &state)?;
     let sort = sort_sql(
         ResourceKind::Group,
         query.sort_by.as_deref(),
@@ -334,31 +255,23 @@ async fn list_groups_inner(state: &AppState, query: ListQuery) -> AppResult<Resp
     ))
 }
 
-pub async fn create_group(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    match create_group_inner(&state, body).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn create_group_inner(state: &AppState, body: Value) -> AppResult<Response> {
-    let write = parse_group_write(body, &state.config, true)?;
+pub async fn create_group(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> AppResult<Response> {
+    let write = parse_group_write(body, &state.config)?;
     let group = groups::insert(&state.pool, &write).await?;
-    let etag = etag_for(group.version);
     let mut response = scim_json(
         StatusCode::CREATED,
         group_to_json(&group, &state.config),
-        Some(etag),
+        Some(etag_for(group.version)),
     );
-    if let Ok(location) = state
-        .config
-        .scim_location(&format!("/scim/v2/Groups/{}", group.id))
-        .parse()
-    {
-        response
-            .headers_mut()
-            .insert(axum::http::header::LOCATION, location);
-    }
+    set_location(
+        &mut response,
+        &state
+            .config
+            .scim_location(&format!("/scim/v2/Groups/{}", group.id)),
+    );
     tracing::info!(group_id = %group.id, "created group");
     Ok(response)
 }
@@ -368,25 +281,13 @@ pub async fn get_group(
     Path(id): Path<String>,
     headers: HeaderMap,
     Query(query): Query<ListQuery>,
-) -> Response {
-    match get_group_inner(&state, &id, &headers, query).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn get_group_inner(
-    state: &AppState,
-    id: &str,
-    headers: &HeaderMap,
-    query: ListQuery,
 ) -> AppResult<Response> {
-    let id = parse_id(id)?;
+    let id = parse_id(&id)?;
     let group = groups::get(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found("Group not found"))?;
     let etag = etag_for(group.version);
-    check_if_none_match(headers, group.version, &etag)?;
+    check_if_none_match(&headers, group.version, &etag)?;
     let body = apply_sparse(
         group_to_json(&group, &state.config),
         query.attributes.as_deref(),
@@ -400,33 +301,14 @@ pub async fn replace_group(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Response {
-    match replace_group_inner(&state, &id, &headers, body).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn replace_group_inner(
-    state: &AppState,
-    id: &str,
-    headers: &HeaderMap,
-    body: Value,
 ) -> AppResult<Response> {
-    let id = parse_id(id)?;
-    if let Some(body_id) = body.get("id").and_then(Value::as_str) {
-        if body_id != id.to_string() {
-            return Err(AppError::bad_request(
-                crate::error::ScimType::Mutability,
-                "id is immutable",
-            ));
-        }
-    }
-    let write = parse_group_write(body, &state.config, true)?;
+    let id = parse_id(&id)?;
+    reject_mismatched_id(&body, id)?;
+    let write = parse_group_write(body, &state.config)?;
     let current = groups::get(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found("Group not found"))?;
-    let expected = parse_if_match(headers)?.unwrap_or(current.version);
+    let expected = parse_if_match(&headers)?.unwrap_or(current.version);
     let group = groups::replace(&state.pool, id, &write, Some(expected)).await?;
     tracing::info!(group_id = %group.id, "replaced group");
     Ok(scim_json(
@@ -441,25 +323,12 @@ pub async fn patch_group(
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(body): Json<Value>,
-) -> Response {
-    match patch_group_inner(&state, &id, &headers, body).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn patch_group_inner(
-    state: &AppState,
-    id: &str,
-    headers: &HeaderMap,
-    body: Value,
 ) -> AppResult<Response> {
-    let id = parse_id(id)?;
+    let id = parse_id(&id)?;
     let current = groups::get(&state.pool, id)
         .await?
         .ok_or_else(|| AppError::not_found("Group not found"))?;
-    let expected = parse_if_match(headers)?;
-    if let Some(expected) = expected {
+    if let Some(expected) = parse_if_match(&headers)? {
         if expected != current.version {
             return Err(AppError::PreconditionFailed);
         }
@@ -467,24 +336,9 @@ async fn patch_group_inner(
     let request = parse_patch(body, state.config.max_patch_ops)?;
     let mut resource = group_to_json(&current, &state.config);
     apply_patch(&mut resource, &request, PatchResource::Group)?;
-    if resource
-        .get("displayName")
-        .and_then(Value::as_str)
-        .is_none()
-    {
-        if let Some(obj) = resource.as_object_mut() {
-            obj.insert(
-                "displayName".into(),
-                Value::String(current.display_name.clone()),
-            );
-        }
-    }
-    if resource.get("schemas").is_none() {
-        if let Some(obj) = resource.as_object_mut() {
-            obj.insert("schemas".into(), serde_json::json!([GROUP_SCHEMA]));
-        }
-    }
-    let write = parse_group_write(resource, &state.config, true)?;
+    restore_required(&mut resource, "displayName", &current.display_name);
+    restore_schema(&mut resource, GROUP_SCHEMA);
+    let write = parse_group_write(resource, &state.config)?;
     let group = groups::replace(&state.pool, id, &write, Some(current.version)).await?;
     tracing::info!(group_id = %group.id, "patched group");
     Ok(scim_json(
@@ -498,27 +352,51 @@ pub async fn delete_group(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
-) -> Response {
-    match delete_group_inner(&state, &id, &headers).await {
-        Ok(response) => response,
-        Err(err) => err.into_response(),
-    }
-}
-
-async fn delete_group_inner(
-    state: &AppState,
-    id: &str,
-    headers: &HeaderMap,
 ) -> AppResult<Response> {
-    let id = parse_id(id)?;
-    let expected = parse_if_match(headers)?;
-    groups::delete(&state.pool, id, expected).await?;
+    let id = parse_id(&id)?;
+    groups::delete(&state.pool, id, parse_if_match(&headers)?).await?;
     tracing::info!(group_id = %id, "deleted group");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 fn parse_id(id: &str) -> AppResult<Uuid> {
     Uuid::parse_str(id).map_err(|_| AppError::not_found("Resource not found"))
+}
+
+fn reject_mismatched_id(body: &Value, id: Uuid) -> AppResult<()> {
+    if let Some(body_id) = body.get("id").and_then(Value::as_str) {
+        if body_id != id.to_string() {
+            return Err(AppError::bad_request(
+                crate::error::ScimType::Mutability,
+                "id is immutable",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn restore_required(resource: &mut Value, key: &str, value: &str) {
+    if resource.get(key).and_then(Value::as_str).is_none() {
+        if let Some(obj) = resource.as_object_mut() {
+            obj.insert(key.into(), Value::String(value.to_string()));
+        }
+    }
+}
+
+fn restore_schema(resource: &mut Value, schema: &str) {
+    if resource.get("schemas").is_none() {
+        if let Some(obj) = resource.as_object_mut() {
+            obj.insert("schemas".into(), serde_json::json!([schema]));
+        }
+    }
+}
+
+fn set_location(response: &mut Response, location: &str) {
+    if let Ok(value) = location.parse() {
+        response
+            .headers_mut()
+            .insert(axum::http::header::LOCATION, value);
+    }
 }
 
 fn pagination(query: &ListQuery, state: &AppState) -> (i64, i64) {

@@ -5,9 +5,9 @@ use sqlx::{PgPool, Postgres, QueryBuilder};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::is_unique_violation;
+use super::{is_unique_violation, push_filter};
 use crate::error::{AppError, AppResult};
-use crate::scim::filter::{CompiledFilter, SqlValue};
+use crate::scim::filter::CompiledFilter;
 use crate::scim::normalize;
 use crate::scim::resource::{GroupRecord, GroupWrite, Member};
 
@@ -47,7 +47,7 @@ pub async fn list(
     count: i64,
 ) -> AppResult<(Vec<GroupRecord>, i64)> {
     let mut count_builder = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM groups g");
-    push_where(&mut count_builder, filter);
+    push_filter(&mut count_builder, filter);
     let total = count_builder
         .build_query_as::<(i64,)>()
         .fetch_one(pool)
@@ -62,7 +62,7 @@ pub async fn list(
     let mut builder = QueryBuilder::<Postgres>::new(
         "SELECT id, external_id, display_name, extra, version, created_at, updated_at FROM groups g",
     );
-    push_where(&mut builder, filter);
+    push_filter(&mut builder, filter);
     builder.push(" ORDER BY ");
     builder.push(sort_sql);
     builder.push(" OFFSET ");
@@ -72,41 +72,6 @@ pub async fn list(
     let rows = builder.build_query_as::<GroupRow>().fetch_all(pool).await?;
     let groups = hydrate_many(pool, rows).await?;
     Ok((groups, total))
-}
-
-fn push_where(builder: &mut QueryBuilder<Postgres>, filter: Option<&CompiledFilter>) {
-    if let Some(filter) = filter {
-        builder.push(" WHERE ");
-        push_sql_with_binds(builder, filter);
-    }
-}
-
-fn push_sql_with_binds(builder: &mut QueryBuilder<Postgres>, filter: &CompiledFilter) {
-    let mut remaining = filter.sql.as_str();
-    while let Some(pos) = remaining.find('$') {
-        builder.push(&remaining[..pos]);
-        let after = &remaining[pos + 1..];
-        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
-        let number: usize = after[..digits].parse().unwrap_or(0);
-        if number == 0 || number > filter.binds.len() {
-            builder.push("$");
-            remaining = after;
-            continue;
-        }
-        match &filter.binds[number - 1] {
-            SqlValue::Text(value) => {
-                builder.push_bind(value.clone());
-            }
-            SqlValue::Bool(value) => {
-                builder.push_bind(*value);
-            }
-            SqlValue::Uuid(value) => {
-                builder.push_bind(*value);
-            }
-        }
-        remaining = &after[digits..];
-    }
-    builder.push(remaining);
 }
 
 pub async fn insert(pool: &PgPool, write: &GroupWrite) -> AppResult<GroupRecord> {
