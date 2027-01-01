@@ -1,0 +1,7 @@
+[advisories]
+# sqlx 0.8 records optional sqlite/mysql crates in Cargo.lock even when those
+# features are disabled. They are not compiled into this Postgres-only binary.
+ignore = [
+    "RUSTSEC-2026-0459",
+    "RUSTSEC-2023-0071",
+]

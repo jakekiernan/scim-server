@@ -1,7 +1,7 @@
 pub mod handlers;
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -11,9 +11,10 @@ use axum::routing::get;
 use axum::Router;
 use sqlx::PgPool;
 use tower_http::limit::RequestBodyLimitLayer;
+use tower_http::timeout::TimeoutLayer;
 use uuid::Uuid;
 
-use crate::auth::{extract_bearer, hash_token, hashes_equal, looks_like_token};
+use crate::auth::{dummy_hash, extract_bearer, hash_token, hashes_equal};
 use crate::config::Config;
 use crate::db::tokens;
 use crate::error::{set_scim_headers, AppError};
@@ -62,13 +63,21 @@ pub fn router(state: AppState) -> Router {
                 .patch(handlers::patch_group)
                 .delete(handlers::delete_group),
         )
+        .fallback(handlers::not_found)
         .layer(middleware::from_fn_with_state(state.clone(), require_auth));
 
     Router::new()
         .route("/healthz", get(handlers::healthz))
         .route("/readyz", get(handlers::readyz))
         .nest("/scim/v2", scim)
+        .fallback(handlers::not_found)
         .layer(RequestBodyLimitLayer::new(max_body))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(state.config.request_timeout_secs),
+        ))
+        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn(map_framework_errors))
         .layer(middleware::from_fn(access_log))
         .layer(middleware::from_fn(assign_request_id))
         .with_state(state)
@@ -79,7 +88,7 @@ async fn assign_request_id(mut request: Request, next: Next) -> Response {
         .headers()
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
-        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .filter(|value| is_safe_request_id(value))
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| Uuid::new_v4().to_string());
     request
@@ -135,11 +144,9 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok());
     let Some(token) = extract_bearer(header) else {
+        let _ = hashes_equal(&dummy_hash(), &dummy_hash());
         return unauthorized();
     };
-    if !looks_like_token(token) {
-        return unauthorized();
-    }
     let hash = match hash_token(token, &state.config.token_pepper) {
         Ok(hash) => hash,
         Err(_) => return unauthorized(),
@@ -148,16 +155,76 @@ async fn require_auth(State(state): State<AppState>, mut request: Request, next:
         Ok(Some(record))
             if record.revoked_at.is_none() && hashes_equal(&record.token_hash, &hash) =>
         {
-            let pool = state.pool.clone();
-            let token_id = record.id;
-            tokio::spawn(async move {
-                let _ = tokens::touch(&pool, token_id).await;
+            if let Err(err) = tokens::touch(&state.pool, record.id).await {
+                tracing::warn!(error = %err, token_id = %record.id, "failed to update token last_used_at");
+            }
+            request.extensions_mut().insert(AuthContext {
+                token_id: record.id,
             });
-            request.extensions_mut().insert(AuthContext { token_id });
             next.run(request).await
         }
-        Ok(_) => unauthorized(),
+        Ok(Some(record)) => {
+            let _ = hashes_equal(&record.token_hash, &hash);
+            unauthorized()
+        }
+        Ok(None) => {
+            let _ = hashes_equal(&dummy_hash(), &hash);
+            unauthorized()
+        }
         Err(err) => err.into_response(),
+    }
+}
+
+fn is_safe_request_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+async fn security_headers(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
+async fn map_framework_errors(request: Request, next: Next) -> Response {
+    let response = next.run(request).await;
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    if content_type.starts_with("application/scim+json") {
+        return response;
+    }
+    match status {
+        StatusCode::PAYLOAD_TOO_LARGE => AppError::PayloadTooLarge.into_response(),
+        StatusCode::REQUEST_TIMEOUT => {
+            AppError::scim(StatusCode::REQUEST_TIMEOUT, None, "Request timed out").into_response()
+        }
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => AppError::invalid_syntax(
+            "Content-Type must be application/scim+json or application/json",
+        )
+        .into_response(),
+        StatusCode::BAD_REQUEST if content_type.starts_with("text/plain") => {
+            AppError::invalid_syntax("Request body or query string is invalid").into_response()
+        }
+        StatusCode::UNPROCESSABLE_ENTITY => {
+            AppError::invalid_syntax("Request body or query string is invalid").into_response()
+        }
+        _ => response,
     }
 }
 

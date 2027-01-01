@@ -36,6 +36,10 @@ pub async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, "ok")
 }
 
+pub async fn not_found() -> Response {
+    AppError::not_found("Endpoint not found").into_response()
+}
+
 pub async fn readyz(State(state): State<AppState>) -> Response {
     match sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&state.pool)
@@ -210,8 +214,11 @@ async fn replace_user_inner(
         }
     }
     let write = parse_user_write(body, &state.config, true)?;
-    let expected = parse_if_match(headers)?;
-    let user = users::replace(&state.pool, id, &write, expected).await?;
+    let current = users::get(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found("User not found"))?;
+    let expected = parse_if_match(headers)?.unwrap_or(current.version);
+    let user = users::replace(&state.pool, id, &write, Some(expected)).await?;
     tracing::info!(user_id = %user.id, "replaced user");
     Ok(scim_json(
         StatusCode::OK,
@@ -407,9 +414,20 @@ async fn replace_group_inner(
     body: Value,
 ) -> AppResult<Response> {
     let id = parse_id(id)?;
+    if let Some(body_id) = body.get("id").and_then(Value::as_str) {
+        if body_id != id.to_string() {
+            return Err(AppError::bad_request(
+                crate::error::ScimType::Mutability,
+                "id is immutable",
+            ));
+        }
+    }
     let write = parse_group_write(body, &state.config, true)?;
-    let expected = parse_if_match(headers)?;
-    let group = groups::replace(&state.pool, id, &write, expected).await?;
+    let current = groups::get(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Group not found"))?;
+    let expected = parse_if_match(headers)?.unwrap_or(current.version);
+    let group = groups::replace(&state.pool, id, &write, Some(expected)).await?;
     tracing::info!(group_id = %group.id, "replaced group");
     Ok(scim_json(
         StatusCode::OK,
@@ -504,7 +522,11 @@ fn parse_id(id: &str) -> AppResult<Uuid> {
 }
 
 fn pagination(query: &ListQuery, state: &AppState) -> (i64, i64) {
-    let start_index = query.start_index.unwrap_or(1).max(1);
+    let start_index = query
+        .start_index
+        .unwrap_or(1)
+        .max(1)
+        .min(state.config.max_start_index);
     let count = match query.count {
         Some(value) if value < 0 => 0,
         Some(value) => value.min(state.config.max_page_size),

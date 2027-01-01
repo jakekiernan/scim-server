@@ -180,6 +180,9 @@ fn add_path(resource: &mut Value, path: &str, value: Value, kind: PatchResource)
         nested.insert(sub.to_string(), coerce_attr_value(sub, value)?);
         return Ok(());
     }
+    if kind == PatchResource::User && is_enterprise_attr(&parsed.attr) {
+        return set_enterprise_attr(obj, &parsed.attr, value);
+    }
     let coerced = coerce_attr_value(&parsed.attr, value)?;
     if coerced.is_array() {
         append_array(obj, &parsed.attr, coerced)
@@ -223,6 +226,9 @@ fn replace_path(
             .ok_or_else(|| AppError::bad_request(ScimType::InvalidPath, "Invalid complex path"))?;
         nested.insert(sub.to_string(), coerce_attr_value(sub, value)?);
         return Ok(());
+    }
+    if kind == PatchResource::User && is_enterprise_attr(&parsed.attr) {
+        return set_enterprise_attr(obj, &parsed.attr, value);
     }
     obj.insert(parsed.attr.clone(), coerce_attr_value(&parsed.attr, value)?);
     Ok(())
@@ -286,7 +292,32 @@ fn remove_path(
         return Ok(());
     }
 
+    if kind == PatchResource::User && is_enterprise_attr(&parsed.attr) {
+        if let Some(Value::Object(enterprise)) = obj.get_mut(ENTERPRISE_USER_SCHEMA) {
+            enterprise.remove(&canonical_attr(&parsed.attr));
+        }
+        return Ok(());
+    }
+
     obj.remove(&parsed.attr);
+    Ok(())
+}
+
+fn is_enterprise_attr(name: &str) -> bool {
+    matches!(
+        canonical_attr(name).as_str(),
+        "employeeNumber" | "costCenter" | "organization" | "division" | "department" | "manager"
+    )
+}
+
+fn set_enterprise_attr(obj: &mut Map<String, Value>, attr: &str, value: Value) -> AppResult<()> {
+    let entry = obj
+        .entry(ENTERPRISE_USER_SCHEMA.to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let enterprise = entry
+        .as_object_mut()
+        .ok_or_else(|| AppError::invalid_value("Enterprise User extension must be an object"))?;
+    enterprise.insert(canonical_attr(attr), value);
     Ok(())
 }
 
@@ -468,6 +499,9 @@ fn parse_patch_path(path: &str) -> AppResult<PatchPath> {
 
 fn strip_schema_prefix(path: &str) -> String {
     if let Some(rest) = path.strip_prefix(&format!("{ENTERPRISE_USER_SCHEMA}:")) {
+        return rest.to_string();
+    }
+    if let Some(rest) = path.strip_prefix(&format!("{ENTERPRISE_USER_SCHEMA}.")) {
         return rest.to_string();
     }
     if let Some(rest) = path.strip_prefix("urn:ietf:params:scim:schemas:core:2.0:User:") {
@@ -695,6 +729,55 @@ mod tests {
         let members = group["members"].as_array().unwrap();
         assert_eq!(members.len(), 1);
         assert_eq!(members[0]["value"], "22222222-2222-2222-2222-222222222222");
+    }
+
+    #[test]
+    fn patch_name_and_remove_title() {
+        let mut user = json!({
+            "userName": "ada.lovelace@example.test",
+            "name": { "givenName": "Ada" },
+            "title": "Mathematician"
+        });
+        let request = parse_patch(
+            json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [
+                    { "op": "replace", "path": "name.givenName", "value": "Augusta" },
+                    { "op": "remove", "path": "title" }
+                ]
+            }),
+            100,
+        )
+        .unwrap();
+        apply_patch(&mut user, &request, PatchResource::User).unwrap();
+        assert_eq!(user["name"]["givenName"], "Augusta");
+        assert!(user.get("title").is_none());
+    }
+
+    #[test]
+    fn enterprise_path_writes_extension_object() {
+        let mut user = json!({
+            "userName": "ada.lovelace@example.test",
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"]
+        });
+        let request = parse_patch(
+            json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{
+                    "op": "replace",
+                    "path": "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department",
+                    "value": "Research"
+                }]
+            }),
+            100,
+        )
+        .unwrap();
+        apply_patch(&mut user, &request, PatchResource::User).unwrap();
+        assert_eq!(
+            user["urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"]["department"],
+            "Research"
+        );
+        assert!(user.get("department").is_none());
     }
 
     #[test]

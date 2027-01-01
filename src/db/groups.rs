@@ -1,8 +1,8 @@
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, QueryBuilder};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::is_unique_violation;
@@ -18,8 +18,8 @@ struct GroupRow {
     display_name: String,
     extra: Value,
     version: i64,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 pub async fn get(pool: &PgPool, id: Uuid) -> AppResult<Option<GroupRecord>> {
@@ -70,10 +70,7 @@ pub async fn list(
     builder.push(" LIMIT ");
     builder.push_bind(count);
     let rows = builder.build_query_as::<GroupRow>().fetch_all(pool).await?;
-    let mut groups = Vec::with_capacity(rows.len());
-    for row in rows {
-        groups.push(hydrate(pool, row).await?);
-    }
+    let groups = hydrate_many(pool, rows).await?;
     Ok((groups, total))
 }
 
@@ -315,28 +312,52 @@ async fn reject_cycle(
     Ok(())
 }
 
-async fn hydrate(pool: &PgPool, row: GroupRow) -> AppResult<GroupRecord> {
-    let members = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+async fn hydrate_many(pool: &PgPool, rows: Vec<GroupRow>) -> AppResult<Vec<GroupRecord>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let memberships = sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>)>(
         r#"
-        SELECT member_id, member_type, display
+        SELECT group_id, member_id, member_type, display
         FROM group_members
-        WHERE group_id = $1
+        WHERE group_id = ANY($1)
         ORDER BY member_type, member_id
         "#,
     )
-    .bind(row.id)
+    .bind(&ids)
     .fetch_all(pool)
-    .await?
-    .into_iter()
-    .map(|(id, member_type, display)| Member {
-        value: id.to_string(),
-        display,
-        type_: Some(member_type),
-        ref_: None,
-    })
-    .collect();
+    .await?;
 
-    Ok(GroupRecord {
+    let mut by_group: std::collections::HashMap<Uuid, Vec<Member>> =
+        std::collections::HashMap::new();
+    for (group_id, member_id, member_type, display) in memberships {
+        by_group.entry(group_id).or_default().push(Member {
+            value: member_id.to_string(),
+            display,
+            type_: Some(member_type),
+            ref_: None,
+        });
+    }
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let members = by_group.remove(&row.id).unwrap_or_default();
+            group_from_row(row, members)
+        })
+        .collect())
+}
+
+async fn hydrate(pool: &PgPool, row: GroupRow) -> AppResult<GroupRecord> {
+    let mut groups = hydrate_many(pool, vec![row]).await?;
+    groups
+        .pop()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("group hydrate failed")))
+}
+
+fn group_from_row(row: GroupRow, members: Vec<Member>) -> GroupRecord {
+    GroupRecord {
         id: row.id,
         external_id: row.external_id,
         display_name: row.display_name,
@@ -345,5 +366,5 @@ async fn hydrate(pool: &PgPool, row: GroupRow) -> AppResult<GroupRecord> {
         created_at: row.created_at,
         updated_at: row.updated_at,
         members,
-    })
+    }
 }
