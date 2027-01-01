@@ -682,3 +682,63 @@ async fn security_and_negative_cases() {
     let body: Value = unknown.json().await.unwrap();
     assert_eq!(body["status"], "404");
 }
+
+#[tokio::test]
+async fn attribute_names_are_case_insensitive() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+
+    let created = app
+        .send(
+            reqwest::Method::POST,
+            "/scim/v2/Users",
+            Some(json!({
+                "Schemas": [USER_SCHEMA],
+                "Username": "case.user@example.test",
+                "Name": { "GivenName": "Ada", "FamilyName": "Lovelace" },
+                "Emails": [{ "Value": "case.user@example.test", "Type": "work", "Primary": true }]
+            })),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let user: Value = created.json().await.unwrap();
+    let id = user["id"].as_str().unwrap().to_string();
+    assert_eq!(user["userName"], "case.user@example.test");
+    assert_eq!(user["name"]["givenName"], "Ada");
+    assert_eq!(user["emails"][0]["value"], "case.user@example.test");
+
+    let filtered = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=name.givenName%20eq%20%22Ada%22",
+            None,
+        )
+        .await;
+    let body: Value = filtered.json().await.unwrap();
+    assert_eq!(body["totalResults"], 1);
+
+    let patched = app
+        .send(
+            reqwest::Method::PATCH,
+            &format!("/scim/v2/Users/{id}"),
+            Some(json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{ "op": "replace", "path": "name.GivenName", "value": "Augusta" }]
+            })),
+        )
+        .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+    let body: Value = patched.json().await.unwrap();
+    assert_eq!(body["name"]["givenName"], "Augusta");
+    assert!(body["name"].get("GivenName").is_none());
+
+    let renamed = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=name.givenName%20eq%20%22Augusta%22",
+            None,
+        )
+        .await;
+    let body: Value = renamed.json().await.unwrap();
+    assert_eq!(body["totalResults"], 1);
+}

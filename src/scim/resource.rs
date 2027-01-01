@@ -293,6 +293,7 @@ pub fn list_response(resources: Vec<Value>, total: i64, start_index: i64) -> Val
 }
 
 pub fn parse_user_write(value: Value, config: &Config) -> AppResult<UserWrite> {
+    let value = canonicalize_user_resource(value)?;
     let obj = value
         .as_object()
         .ok_or_else(|| AppError::invalid_syntax("User payload must be a JSON object"))?;
@@ -411,6 +412,7 @@ pub fn parse_user_write(value: Value, config: &Config) -> AppResult<UserWrite> {
 }
 
 pub fn parse_group_write(value: Value, config: &Config) -> AppResult<GroupWrite> {
+    let value = canonicalize_group_resource(value)?;
     let obj = value
         .as_object()
         .ok_or_else(|| AppError::invalid_syntax("Group payload must be a JSON object"))?;
@@ -647,5 +649,308 @@ fn check_len(name: &str, value: &str, max: usize) -> AppResult<()> {
         )))
     } else {
         Ok(())
+    }
+}
+
+/// RFC 7643 §2.1: attribute names are case-insensitive. Store camelCase so
+/// filters and later PATCH paths hit the same JSON keys the IdP wrote.
+pub fn canonicalize_user_resource(value: Value) -> AppResult<Value> {
+    let Value::Object(obj) = value else {
+        return Ok(value);
+    };
+    let mut obj = canonicalize_keys(obj, canonical_user_key)?;
+    rewrite_complex(&mut obj, "name", canonical_name_key)?;
+    for key in [
+        "emails",
+        "phoneNumbers",
+        "ims",
+        "photos",
+        "entitlements",
+        "roles",
+        "x509Certificates",
+    ] {
+        rewrite_multi(&mut obj, key, canonical_multi_key)?;
+    }
+    rewrite_multi(&mut obj, "addresses", canonical_address_key)?;
+    rewrite_multi(&mut obj, "groups", canonical_member_key)?;
+    if let Some(enterprise) = obj.remove(ENTERPRISE_USER_SCHEMA) {
+        obj.insert(
+            ENTERPRISE_USER_SCHEMA.into(),
+            canonicalize_enterprise(enterprise)?,
+        );
+    }
+    Ok(Value::Object(obj))
+}
+
+pub fn canonicalize_group_resource(value: Value) -> AppResult<Value> {
+    let Value::Object(obj) = value else {
+        return Ok(value);
+    };
+    let mut obj = canonicalize_keys(obj, canonical_group_key)?;
+    rewrite_multi(&mut obj, "members", canonical_member_key)?;
+    Ok(Value::Object(obj))
+}
+
+pub fn canonical_sub_attr(attr: &str, sub: &str) -> String {
+    match attr {
+        "name" => canonical_name_key(sub),
+        "emails" | "phoneNumbers" | "ims" | "photos" | "entitlements" | "roles"
+        | "x509Certificates" => canonical_multi_key(sub),
+        "addresses" => canonical_address_key(sub),
+        "members" | "groups" => canonical_member_key(sub),
+        "manager" => canonical_manager_key(sub),
+        _ => sub.to_string(),
+    }
+}
+
+fn canonicalize_enterprise(value: Value) -> AppResult<Value> {
+    let Value::Object(obj) = value else {
+        return Ok(value);
+    };
+    let mut obj = canonicalize_keys(obj, canonical_enterprise_key)?;
+    if let Some(manager) = obj.get("manager").cloned() {
+        if manager.is_object() {
+            obj.insert(
+                "manager".into(),
+                canonicalize_complex(manager, canonical_manager_key)?,
+            );
+        }
+    }
+    Ok(Value::Object(obj))
+}
+
+fn rewrite_complex(
+    obj: &mut Map<String, Value>,
+    key: &str,
+    canon: fn(&str) -> String,
+) -> AppResult<()> {
+    if let Some(value) = obj.get(key).cloned() {
+        obj.insert(key.into(), canonicalize_complex(value, canon)?);
+    }
+    Ok(())
+}
+
+fn rewrite_multi(
+    obj: &mut Map<String, Value>,
+    key: &str,
+    canon: fn(&str) -> String,
+) -> AppResult<()> {
+    if let Some(value) = obj.get(key).cloned() {
+        obj.insert(key.into(), canonicalize_multi(value, canon)?);
+    }
+    Ok(())
+}
+
+fn canonicalize_complex(value: Value, canon: fn(&str) -> String) -> AppResult<Value> {
+    match value {
+        Value::Object(obj) => Ok(Value::Object(canonicalize_keys(obj, canon)?)),
+        other => Ok(other),
+    }
+}
+
+fn canonicalize_multi(value: Value, canon: fn(&str) -> String) -> AppResult<Value> {
+    match value {
+        Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(canonicalize_complex(item, canon)?);
+            }
+            Ok(Value::Array(out))
+        }
+        other => Ok(other),
+    }
+}
+
+fn canonicalize_keys(
+    obj: Map<String, Value>,
+    canon: fn(&str) -> String,
+) -> AppResult<Map<String, Value>> {
+    let mut out = Map::new();
+    for (key, value) in obj {
+        let canonical = canon(&key);
+        if out.contains_key(&canonical) {
+            return Err(AppError::invalid_syntax("Duplicate attribute names"));
+        }
+        out.insert(canonical, value);
+    }
+    Ok(out)
+}
+
+fn canonical_known(name: &str, known: &[&str]) -> String {
+    known
+        .iter()
+        .find(|candidate| candidate.eq_ignore_ascii_case(name))
+        .map(|candidate| (*candidate).to_string())
+        .unwrap_or_else(|| name.to_string())
+}
+
+fn canonical_user_key(key: &str) -> String {
+    if key.eq_ignore_ascii_case(ENTERPRISE_USER_SCHEMA) {
+        return ENTERPRISE_USER_SCHEMA.to_string();
+    }
+    canonical_known(
+        key,
+        &[
+            "schemas",
+            "id",
+            "externalId",
+            "userName",
+            "displayName",
+            "nickName",
+            "profileUrl",
+            "title",
+            "userType",
+            "preferredLanguage",
+            "locale",
+            "timezone",
+            "active",
+            "name",
+            "emails",
+            "phoneNumbers",
+            "ims",
+            "photos",
+            "addresses",
+            "groups",
+            "entitlements",
+            "roles",
+            "x509Certificates",
+            "password",
+            "meta",
+        ],
+    )
+}
+
+fn canonical_group_key(key: &str) -> String {
+    canonical_known(
+        key,
+        &[
+            "schemas",
+            "id",
+            "externalId",
+            "displayName",
+            "members",
+            "meta",
+        ],
+    )
+}
+
+fn canonical_name_key(key: &str) -> String {
+    canonical_known(
+        key,
+        &[
+            "formatted",
+            "familyName",
+            "givenName",
+            "middleName",
+            "honorificPrefix",
+            "honorificSuffix",
+        ],
+    )
+}
+
+fn canonical_multi_key(key: &str) -> String {
+    canonical_known(key, &["value", "display", "type", "primary"])
+}
+
+fn canonical_address_key(key: &str) -> String {
+    canonical_known(
+        key,
+        &[
+            "formatted",
+            "streetAddress",
+            "locality",
+            "region",
+            "postalCode",
+            "country",
+            "type",
+            "primary",
+        ],
+    )
+}
+
+fn canonical_member_key(key: &str) -> String {
+    canonical_known(key, &["value", "$ref", "display", "type"])
+}
+
+fn canonical_enterprise_key(key: &str) -> String {
+    canonical_known(
+        key,
+        &[
+            "employeeNumber",
+            "costCenter",
+            "organization",
+            "division",
+            "department",
+            "manager",
+        ],
+    )
+}
+
+fn canonical_manager_key(key: &str) -> String {
+    canonical_known(key, &["value", "$ref", "displayName"])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn config() -> Config {
+        Config {
+            database_url: "postgres://scim:scim@localhost/scim".into(),
+            bind_addr: "127.0.0.1:8080".parse().unwrap(),
+            base_url: "http://localhost:8080".into(),
+            token_pepper: "replace-with-a-long-random-pepper-32b".into(),
+            bootstrap_token: None,
+            max_page_size: 200,
+            default_page_size: 100,
+            max_body_bytes: 1_048_576,
+            max_filter_len: 8_192,
+            max_patch_ops: 100,
+            max_string_len: 1_024,
+            max_multivalue: 100,
+            max_group_members: 10_000,
+            max_start_index: 1_000_000,
+            statement_timeout_ms: 5_000,
+            request_timeout_secs: 30,
+        }
+    }
+
+    #[test]
+    fn parse_user_canonicalizes_attribute_case() {
+        let write = parse_user_write(
+            json!({
+                "Schemas": [USER_SCHEMA],
+                "Username": "ada.lovelace@example.test",
+                "Name": { "GivenName": "Ada", "FamilyName": "Lovelace" },
+                "Emails": [{ "Value": "ada.lovelace@example.test", "Type": "work", "Primary": true }]
+            }),
+            &config(),
+        )
+        .unwrap();
+        assert_eq!(write.user_name, "ada.lovelace@example.test");
+        assert_eq!(write.name["givenName"], "Ada");
+        assert_eq!(write.name["familyName"], "Lovelace");
+        assert_eq!(write.emails[0]["value"], "ada.lovelace@example.test");
+        assert_eq!(write.emails[0]["type"], "work");
+        assert_eq!(write.emails[0]["primary"], true);
+    }
+
+    #[test]
+    fn parse_group_canonicalizes_member_keys() {
+        let write = parse_group_write(
+            json!({
+                "Schemas": [GROUP_SCHEMA],
+                "DisplayName": "Engineering",
+                "Members": [{ "Value": "11111111-1111-1111-1111-111111111111" }]
+            }),
+            &config(),
+        )
+        .unwrap();
+        assert_eq!(write.display_name, "Engineering");
+        assert_eq!(
+            write.members[0].value,
+            "11111111-1111-1111-1111-111111111111"
+        );
     }
 }

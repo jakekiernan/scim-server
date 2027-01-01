@@ -2,7 +2,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::filter::{parse_filter, CompareOp, Filter, FilterValue};
-use super::resource::coerce_bool;
+use super::resource::{
+    canonical_sub_attr, canonicalize_group_resource, canonicalize_user_resource, coerce_bool,
+};
 use super::{ENTERPRISE_USER_SCHEMA, PATCH_SCHEMA};
 use crate::error::{AppError, AppResult, ScimType};
 
@@ -60,6 +62,10 @@ pub fn apply_patch(
         apply_operation(resource, operation, kind)?;
     }
     coerce_resource_bools(resource, kind);
+    *resource = match kind {
+        PatchResource::User => canonicalize_user_resource(resource.clone())?,
+        PatchResource::Group => canonicalize_group_resource(resource.clone())?,
+    };
     Ok(())
 }
 
@@ -473,7 +479,7 @@ fn parse_patch_path(path: &str) -> AppResult<PatchPath> {
         let sub = if rest.is_empty() {
             None
         } else {
-            Some(rest.to_string())
+            Some(canonical_sub_attr(&attr, rest))
         };
         return Ok(PatchPath {
             attr,
@@ -483,9 +489,10 @@ fn parse_patch_path(path: &str) -> AppResult<PatchPath> {
     }
 
     if let Some((attr, sub)) = path.split_once('.') {
+        let attr = canonical_attr(attr);
         return Ok(PatchPath {
-            attr: canonical_attr(attr),
-            sub: Some(sub.to_string()),
+            sub: Some(canonical_sub_attr(&attr, sub)),
+            attr,
             filter: None,
         });
     }
@@ -751,6 +758,28 @@ mod tests {
         apply_patch(&mut user, &request, PatchResource::User).unwrap();
         assert_eq!(user["name"]["givenName"], "Augusta");
         assert!(user.get("title").is_none());
+    }
+
+    #[test]
+    fn patch_name_sub_attr_is_case_insensitive() {
+        let mut user = json!({
+            "userName": "ada.lovelace@example.test",
+            "name": { "givenName": "Ada", "familyName": "Lovelace" }
+        });
+        let request = parse_patch(
+            json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [
+                    { "op": "replace", "path": "name.GivenName", "value": "Augusta" }
+                ]
+            }),
+            100,
+        )
+        .unwrap();
+        apply_patch(&mut user, &request, PatchResource::User).unwrap();
+        assert_eq!(user["name"]["givenName"], "Augusta");
+        assert!(user["name"].get("GivenName").is_none());
+        assert_eq!(user["name"]["familyName"], "Lovelace");
     }
 
     #[test]
