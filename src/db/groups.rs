@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, QueryBuilder};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::is_unique_violation;
+use super::{is_unique_violation, push_filter};
 use crate::error::{AppError, AppResult};
-use crate::scim::filter::{CompiledFilter, SqlValue};
+use crate::scim::filter::CompiledFilter;
 use crate::scim::normalize;
 use crate::scim::resource::{GroupRecord, GroupWrite, Member};
 
@@ -18,8 +18,8 @@ struct GroupRow {
     display_name: String,
     extra: Value,
     version: i64,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 pub async fn get(pool: &PgPool, id: Uuid) -> AppResult<Option<GroupRecord>> {
@@ -47,7 +47,7 @@ pub async fn list(
     count: i64,
 ) -> AppResult<(Vec<GroupRecord>, i64)> {
     let mut count_builder = QueryBuilder::<Postgres>::new("SELECT COUNT(*) FROM groups g");
-    push_where(&mut count_builder, filter);
+    push_filter(&mut count_builder, filter);
     let total = count_builder
         .build_query_as::<(i64,)>()
         .fetch_one(pool)
@@ -62,7 +62,7 @@ pub async fn list(
     let mut builder = QueryBuilder::<Postgres>::new(
         "SELECT id, external_id, display_name, extra, version, created_at, updated_at FROM groups g",
     );
-    push_where(&mut builder, filter);
+    push_filter(&mut builder, filter);
     builder.push(" ORDER BY ");
     builder.push(sort_sql);
     builder.push(" OFFSET ");
@@ -70,46 +70,8 @@ pub async fn list(
     builder.push(" LIMIT ");
     builder.push_bind(count);
     let rows = builder.build_query_as::<GroupRow>().fetch_all(pool).await?;
-    let mut groups = Vec::with_capacity(rows.len());
-    for row in rows {
-        groups.push(hydrate(pool, row).await?);
-    }
+    let groups = hydrate_many(pool, rows).await?;
     Ok((groups, total))
-}
-
-fn push_where(builder: &mut QueryBuilder<Postgres>, filter: Option<&CompiledFilter>) {
-    if let Some(filter) = filter {
-        builder.push(" WHERE ");
-        push_sql_with_binds(builder, filter);
-    }
-}
-
-fn push_sql_with_binds(builder: &mut QueryBuilder<Postgres>, filter: &CompiledFilter) {
-    let mut remaining = filter.sql.as_str();
-    while let Some(pos) = remaining.find('$') {
-        builder.push(&remaining[..pos]);
-        let after = &remaining[pos + 1..];
-        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
-        let number: usize = after[..digits].parse().unwrap_or(0);
-        if number == 0 || number > filter.binds.len() {
-            builder.push("$");
-            remaining = after;
-            continue;
-        }
-        match &filter.binds[number - 1] {
-            SqlValue::Text(value) => {
-                builder.push_bind(value.clone());
-            }
-            SqlValue::Bool(value) => {
-                builder.push_bind(*value);
-            }
-            SqlValue::Uuid(value) => {
-                builder.push_bind(*value);
-            }
-        }
-        remaining = &after[digits..];
-    }
-    builder.push(remaining);
 }
 
 pub async fn insert(pool: &PgPool, write: &GroupWrite) -> AppResult<GroupRecord> {
@@ -315,28 +277,52 @@ async fn reject_cycle(
     Ok(())
 }
 
-async fn hydrate(pool: &PgPool, row: GroupRow) -> AppResult<GroupRecord> {
-    let members = sqlx::query_as::<_, (Uuid, String, Option<String>)>(
+async fn hydrate_many(pool: &PgPool, rows: Vec<GroupRow>) -> AppResult<Vec<GroupRecord>> {
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<Uuid> = rows.iter().map(|row| row.id).collect();
+    let memberships = sqlx::query_as::<_, (Uuid, Uuid, String, Option<String>)>(
         r#"
-        SELECT member_id, member_type, display
+        SELECT group_id, member_id, member_type, display
         FROM group_members
-        WHERE group_id = $1
+        WHERE group_id = ANY($1)
         ORDER BY member_type, member_id
         "#,
     )
-    .bind(row.id)
+    .bind(&ids)
     .fetch_all(pool)
-    .await?
-    .into_iter()
-    .map(|(id, member_type, display)| Member {
-        value: id.to_string(),
-        display,
-        type_: Some(member_type),
-        ref_: None,
-    })
-    .collect();
+    .await?;
 
-    Ok(GroupRecord {
+    let mut by_group: std::collections::HashMap<Uuid, Vec<Member>> =
+        std::collections::HashMap::new();
+    for (group_id, member_id, member_type, display) in memberships {
+        by_group.entry(group_id).or_default().push(Member {
+            value: member_id.to_string(),
+            display,
+            type_: Some(member_type),
+            ref_: None,
+        });
+    }
+
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            let members = by_group.remove(&row.id).unwrap_or_default();
+            group_from_row(row, members)
+        })
+        .collect())
+}
+
+async fn hydrate(pool: &PgPool, row: GroupRow) -> AppResult<GroupRecord> {
+    let mut groups = hydrate_many(pool, vec![row]).await?;
+    groups
+        .pop()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("group hydrate failed")))
+}
+
+fn group_from_row(row: GroupRow, members: Vec<Member>) -> GroupRecord {
+    GroupRecord {
         id: row.id,
         external_id: row.external_id,
         display_name: row.display_name,
@@ -345,5 +331,5 @@ async fn hydrate(pool: &PgPool, row: GroupRow) -> AppResult<GroupRecord> {
         created_at: row.created_at,
         updated_at: row.updated_at,
         members,
-    })
+    }
 }

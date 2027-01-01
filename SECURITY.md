@@ -1,0 +1,38 @@
+# Security policy
+
+## Supported versions
+
+Security fixes land on `main`.
+
+## Reporting a vulnerability
+
+Use GitHub private vulnerability reporting on this repository if it is enabled. If it is not, open a private advisory request with the repository owner. Do not file a public issue for an unfixed vulnerability.
+
+Include:
+
+- A description of the issue and impact
+- Steps to reproduce with synthetic data only
+- Affected commit or version
+
+Please do not include real directory data, production tokens, or employer systems.
+
+## Security design
+
+- IdP clients authenticate with a bearer token. Tokens are 256-bit random values, shown once, and stored as `HMAC-SHA-256(pepper, token)`.
+- `SCIM_TOKEN_PEPPER` must be at least 32 characters and must not be committed.
+- The process speaks HTTP. Terminate TLS in front of it before exposing `/scim/v2`.
+- Logs omit `Authorization`, query strings, request bodies, and resource attributes.
+- Filter SQL is compiled from an attribute allow-list and bound parameters.
+- Optional SCIM `password` values are hashed with Argon2id and never returned.
+
+## Deliberate tradeoffs
+
+- Static bearer tokens match Entra ID and common Okta app configurations. A leaked token is full directory access. Rotate by minting a replacement, updating the IdP, then revoking the old token id.
+- HMAC is used for API tokens because they are high-entropy secrets, not user passwords.
+- `If-Match` is enforced when present. PUT and PATCH also use the version read at the start of the request so concurrent writes fail with 412 instead of silently losing an update.
+- Entra ID's default PATCH dialect is accepted: string booleans for `active`, and member removal with a value array. A literal RFC reading of that member-remove payload would wipe the group.
+- Rate limiting is expected at the reverse proxy. The process enforces body, filter, page, member, and statement timeouts.
+
+## Local compose secrets
+
+`docker-compose.yml` contains local-only defaults, including a bootstrap token. Do not reuse those values outside a laptop demo.

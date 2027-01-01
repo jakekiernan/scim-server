@@ -31,7 +31,7 @@ impl TestApp {
             .await
             .expect("truncate");
 
-        let pepper = "integration-test-pepper".to_string();
+        let pepper = "integration-test-pepper-32chars!!".to_string();
         let issued = generate_token("integration", &pepper).expect("token");
         tokens::insert(&pool, &issued).await.expect("insert token");
 
@@ -48,6 +48,10 @@ impl TestApp {
             max_patch_ops: 100,
             max_string_len: 1_024,
             max_multivalue: 100,
+            max_group_members: 10_000,
+            max_start_index: 1_000_000,
+            statement_timeout_ms: 5_000,
+            request_timeout_secs: 30,
         };
         let state = AppState {
             pool: pool.clone(),
@@ -520,7 +524,7 @@ async fn revoked_token_is_rejected() {
     let app = TestApp::start().await;
     let record = tokens::find_by_hash(
         &app.pool,
-        &scim_server::auth::hash_token(&app.token, "integration-test-pepper").unwrap(),
+        &scim_server::auth::hash_token(&app.token, "integration-test-pepper-32chars!!").unwrap(),
     )
     .await
     .unwrap()
@@ -545,4 +549,136 @@ async fn invalid_filter_returns_scim_error() {
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["scimType"], "invalidFilter");
+}
+
+#[tokio::test]
+async fn security_and_negative_cases() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+
+    let wrong = app
+        .client
+        .get(app.url("/scim/v2/Users"))
+        .bearer_auth("scim_this_token_is_not_the_real_one_000000")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        wrong
+            .headers()
+            .get("www-authenticate")
+            .and_then(|value| value.to_str().ok()),
+        Some("Bearer realm=\"scim\"")
+    );
+
+    let created = app
+        .send(
+            reqwest::Method::POST,
+            "/scim/v2/Users",
+            Some(json!({
+                "schemas": [USER_SCHEMA],
+                "userName": "password.user@example.test",
+                "password": "OktaPlaceholder1!",
+                "active": true
+            })),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    assert_eq!(
+        created
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        created
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|value| value.to_str().ok()),
+        Some("nosniff")
+    );
+    let user: Value = created.json().await.unwrap();
+    assert!(user.get("password").is_none());
+    let id = user["id"].as_str().unwrap().to_string();
+
+    let malformed = app
+        .client
+        .post(app.url("/scim/v2/Users"))
+        .bearer_auth(&app.token)
+        .header("Content-Type", "application/scim+json")
+        .body("{bad")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        malformed
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("application/scim+json")
+    );
+    let body: Value = malformed.json().await.unwrap();
+    assert_eq!(body["scimType"], "invalidSyntax");
+
+    let too_large = app
+        .client
+        .post(app.url("/scim/v2/Users"))
+        .bearer_auth(&app.token)
+        .header("Content-Type", "application/scim+json")
+        .body("x".repeat(1_048_577))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(too_large.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    let body: Value = too_large.json().await.unwrap();
+    assert_eq!(body["status"], "413");
+
+    let enterprise = app
+        .send(
+            reqwest::Method::PATCH,
+            &format!("/scim/v2/Users/{id}"),
+            Some(json!({
+                "schemas": [PATCH_SCHEMA],
+                "Operations": [{
+                    "op": "replace",
+                    "path": "urn:ietf:params:scim:schemas:extension:enterprise:2.0:User:department",
+                    "value": "Research"
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(enterprise.status(), StatusCode::OK);
+    let body: Value = enterprise.json().await.unwrap();
+    assert_eq!(
+        body["urn:ietf:params:scim:schemas:extension:enterprise:2.0:User"]["department"],
+        "Research"
+    );
+    assert!(body.get("department").is_none());
+
+    let like_injection = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users?filter=userName%20co%20%22%25%22",
+            None,
+        )
+        .await;
+    let body: Value = like_injection.json().await.unwrap();
+    assert_eq!(body["totalResults"], 0);
+
+    let missing = app
+        .send(
+            reqwest::Method::GET,
+            "/scim/v2/Users/00000000-0000-0000-0000-000000000000",
+            None,
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+    let unknown = app.send(reqwest::Method::GET, "/scim/v2/Bulk", None).await;
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let body: Value = unknown.json().await.unwrap();
+    assert_eq!(body["status"], "404");
 }

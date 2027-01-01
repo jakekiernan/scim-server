@@ -5,13 +5,30 @@ pub mod users;
 use sqlx::postgres::PgPoolOptions;
 use sqlx::PgPool;
 
+use sqlx::{Postgres, QueryBuilder};
+
 use crate::auth::IssuedToken;
 use crate::config::Config;
 use crate::error::AppResult;
+use crate::scim::filter::{CompiledFilter, SqlValue};
 
 pub async fn connect(database_url: &str) -> anyhow::Result<PgPool> {
+    connect_with_timeout(database_url, 5_000).await
+}
+
+pub async fn connect_with_timeout(
+    database_url: &str,
+    statement_timeout_ms: u64,
+) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(10)
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                let sql = format!("SET statement_timeout = {statement_timeout_ms}");
+                sqlx::query(&sql).execute(conn).await?;
+                Ok(())
+            })
+        })
         .connect(database_url)
         .await?;
     Ok(pool)
@@ -41,6 +58,38 @@ pub async fn bootstrap_token(pool: &PgPool, config: &Config) -> AppResult<()> {
     tokens::insert(pool, &issued).await?;
     tracing::info!(token_id = %issued.id, "stored bootstrap API token");
     Ok(())
+}
+
+pub fn push_filter(builder: &mut QueryBuilder<Postgres>, filter: Option<&CompiledFilter>) {
+    let Some(filter) = filter else {
+        return;
+    };
+    builder.push(" WHERE ");
+    let mut remaining = filter.sql.as_str();
+    while let Some(pos) = remaining.find('$') {
+        builder.push(&remaining[..pos]);
+        let after = &remaining[pos + 1..];
+        let digits = after.chars().take_while(|c| c.is_ascii_digit()).count();
+        let number: usize = after[..digits].parse().unwrap_or(0);
+        if number == 0 || number > filter.binds.len() {
+            builder.push("$");
+            remaining = after;
+            continue;
+        }
+        match &filter.binds[number - 1] {
+            SqlValue::Text(value) => {
+                builder.push_bind(value.clone());
+            }
+            SqlValue::Bool(value) => {
+                builder.push_bind(*value);
+            }
+            SqlValue::Uuid(value) => {
+                builder.push_bind(*value);
+            }
+        }
+        remaining = &after[digits..];
+    }
+    builder.push(remaining);
 }
 
 pub fn is_unique_violation(err: &sqlx::Error) -> bool {

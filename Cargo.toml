@@ -22,9 +22,8 @@ anyhow = "1"
 argon2 = "0.5"
 axum = { version = "0.8", features = ["macros"] }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+time = { version = "0.3", features = ["formatting", "parsing", "serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-hex = "0.4"
 hmac = "0.12"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
@@ -35,7 +34,7 @@ sqlx = { version = "0.8", default-features = false, features = [
     "tls-rustls",
     "postgres",
     "uuid",
-    "chrono",
+    "time",
     "json",
     "migrate",
     "macros",
@@ -44,7 +43,7 @@ subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "net"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["limit", "request-id", "trace", "util"] }
+tower-http = { version = "0.6", features = ["limit", "request-id", "timeout", "trace", "util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["serde", "v4"] }

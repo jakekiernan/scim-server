@@ -27,7 +27,7 @@ jobs:
           --health-retries 10
     env:
       DATABASE_URL: postgres://scim:scim@localhost:5432/scim
-      SCIM_TOKEN_PEPPER: ci-pepper-not-for-production
+      SCIM_TOKEN_PEPPER: ci-pepper-not-for-production-32b
       CARGO_TERM_COLOR: always
     steps:
       - name: Checkout

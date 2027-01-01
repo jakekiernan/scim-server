@@ -1,10 +1,29 @@
 # scim-server
 
-A SCIM 2.0 service provider written in Rust. An identity provider such as Okta or Microsoft Entra ID can provision users and groups into it.
+[![CI](https://github.com/jakekiernan/scim-server/actions/workflows/ci.yml/badge.svg)](https://github.com/jakekiernan/scim-server/actions/workflows/ci.yml)
+[![Dependency audit](https://github.com/jakekiernan/scim-server/actions/workflows/audit.yml/badge.svg)](https://github.com/jakekiernan/scim-server/actions/workflows/audit.yml)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-This is a portfolio project. Documentation and tests use synthetic identities only (`*.example.test` addresses and generated UUIDs).
+`scim-server` is a SCIM 2.0 service provider written in Rust. An identity provider such as Okta or Microsoft Entra ID can provision users and groups into it over HTTPS, using a bearer token and the standard `/Users` and `/Groups` resources.
 
-Design notes live in [docs/plan.md](docs/plan.md).
+This is a portfolio project. Documentation and tests use synthetic identities only (`*.example.test` addresses and generated UUIDs). Design notes live in [docs/plan.md](docs/plan.md). Security reporting and tradeoffs live in [SECURITY.md](SECURITY.md).
+
+## Architecture
+
+```
+  Okta / Entra ID
+        |  Authorization: Bearer <token>
+        v
+  TLS terminator / reverse proxy   (required in production)
+        |
+        v
+  axum HTTP  -->  bearer auth (HMAC-SHA-256 + pepper)
+        |         SCIM handlers, filter compiler, PATCH engine
+        v
+  PostgreSQL  (users, groups, memberships, hashed tokens)
+```
+
+The process is stateless. Health checks need no token; every `/scim/v2` route does.
 
 ## Features
 
@@ -17,8 +36,6 @@ Design notes live in [docs/plan.md](docs/plan.md).
 - Bearer-token auth with HMAC-SHA-256 hashes and a server pepper
 - Structured JSON logs that omit tokens, query strings, and resource attributes
 - PostgreSQL persistence with sqlx migrations
-
-The process speaks HTTP. Terminate TLS in front of it before exposing a provisioning endpoint.
 
 ## Quickstart with Docker Compose
 
@@ -34,13 +51,20 @@ scim_local_dev_token_not_for_production_use_0001
 
 Do not reuse that value outside a laptop demo.
 
+```bash
+export TOKEN='scim_local_dev_token_not_for_production_use_0001'
+curl -sS -H "Authorization: Bearer $TOKEN" \
+  -H "Accept: application/scim+json" \
+  http://localhost:8080/scim/v2/ServiceProviderConfig
+```
+
 ## Quickstart without Docker
 
 Requirements: Rust 1.101, PostgreSQL 16.
 
 ```bash
 export DATABASE_URL=postgres://scim:scim@localhost:5432/scim
-export SCIM_TOKEN_PEPPER=replace-with-a-long-random-pepper
+export SCIM_TOKEN_PEPPER=replace-with-a-long-random-pepper-32b
 export SCIM_BASE_URL=http://localhost:8080
 export LOG_FORMAT=pretty
 
@@ -49,7 +73,7 @@ cargo run -- token create --name okta-dev
 cargo run -- serve
 ```
 
-`token create` prints the raw bearer token once. Store it in the IdP provisioning configuration. The database keeps only the hash.
+`token create` prints the raw bearer token once. Store it in the IdP provisioning configuration. The database keeps only the hash. `SCIM_TOKEN_PEPPER` must be at least 32 characters.
 
 ## Example calls
 
@@ -157,7 +181,7 @@ curl -sS "$BASE/readyz"
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `DATABASE_URL` | yes | Postgres connection string |
-| `SCIM_TOKEN_PEPPER` | yes | HMAC pepper for token hashes, at least 16 characters |
+| `SCIM_TOKEN_PEPPER` | yes | HMAC pepper for token hashes, at least 32 characters |
 | `SCIM_BASE_URL` | no | Public base URL used in `meta.location` |
 | `BIND_ADDR` | no | Listen address, default `0.0.0.0:8080` |
 | `SCIM_BOOTSTRAP_TOKEN` | no | If set and no tokens exist, hash and store this token at startup |
@@ -176,13 +200,7 @@ scim-server token revoke --id <uuid>
 
 ## Security notes
 
-- Bearer tokens are 256-bit random values. They are stored as `HMAC-SHA-256(pepper, token)`. A database dump without the pepper is not enough to authenticate.
-- Token comparison is constant-time after the hash lookup. Missing, unknown, and revoked tokens all return the same 401 body.
-- The optional SCIM `password` attribute is hashed with Argon2id and never returned.
-- Logs record request id, method, route, status, and latency. They do not record `Authorization`, query strings, or payloads, because those carry directory PII.
-- Filter SQL is compiled through an attribute allow-list and bound parameters.
-- Rotate a leaked token by minting a replacement, updating the IdP, then revoking the old token id.
-- Put rate limits and TLS on the reverse proxy. This process does not terminate TLS.
+Tokens are stored as `HMAC-SHA-256(pepper, token)`. Logs omit `Authorization`, query strings, and payloads. TLS and rate limits belong on the reverse proxy. Details and tradeoffs are in [SECURITY.md](SECURITY.md).
 
 ## Tests
 
@@ -193,7 +211,7 @@ cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-targets
 ```
 
-Integration tests in `tests/api.rs` start the HTTP server and exercise the SCIM endpoints against Postgres.
+`tests/api.rs` starts the HTTP server and hits the SCIM endpoints against Postgres.
 
 ## Deferred
 
