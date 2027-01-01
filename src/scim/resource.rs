@@ -1,6 +1,7 @@
-use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{etag_for, ENTERPRISE_USER_SCHEMA, GROUP_SCHEMA, LIST_SCHEMA, USER_SCHEMA};
@@ -136,8 +137,8 @@ pub struct UserRecord {
     pub extra: Value,
     pub password_hash: Option<String>,
     pub version: i64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
     pub groups: Vec<GroupRef>,
 }
 
@@ -148,8 +149,8 @@ pub struct GroupRecord {
     pub display_name: String,
     pub extra: Value,
     pub version: i64,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
+    pub created_at: OffsetDateTime,
+    pub updated_at: OffsetDateTime,
     pub members: Vec<Member>,
 }
 
@@ -188,8 +189,9 @@ pub struct GroupWrite {
     pub members: Vec<Member>,
 }
 
-pub fn format_ts(ts: DateTime<Utc>) -> String {
-    ts.to_rfc3339_opts(SecondsFormat::Millis, true)
+pub fn format_ts(ts: OffsetDateTime) -> String {
+    ts.format(&Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".to_string())
 }
 
 pub fn user_to_json(user: &UserRecord, config: &Config) -> Value {
@@ -330,6 +332,9 @@ pub fn parse_user_write(
 
     let password = match obj.get("password") {
         Some(Value::String(password)) => {
+            if password.is_empty() {
+                return Err(AppError::invalid_value("password must not be empty"));
+            }
             check_len("password", password, config.max_string_len)?;
             Some(password.clone())
         }
@@ -446,7 +451,7 @@ pub fn parse_group_write(
     };
     check_len("displayName", &display_name, config.max_string_len)?;
 
-    let members = parse_members(obj.get("members"), config)?;
+    let members = parse_members(obj.get("members"), config.max_group_members)?;
     let extra = collect_extra(
         obj,
         &[
@@ -468,11 +473,11 @@ pub fn parse_group_write(
     })
 }
 
-pub fn parse_members(value: Option<&Value>, config: &Config) -> AppResult<Vec<Member>> {
+pub fn parse_members(value: Option<&Value>, max_members: usize) -> AppResult<Vec<Member>> {
     match value {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Array(items)) => {
-            if items.len() > config.max_multivalue {
+            if items.len() > max_members {
                 return Err(AppError::invalid_value("members exceeds the allowed size"));
             }
             items.iter().map(parse_member).collect()
@@ -569,6 +574,12 @@ pub fn hash_password(password: &str) -> AppResult<String> {
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())
         .map_err(|_| AppError::Internal(anyhow::anyhow!("password hashing failed")))
+}
+
+pub async fn hash_password_async(password: String) -> AppResult<String> {
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("password hashing task failed")))?
 }
 
 fn insert_opt(obj: &mut Map<String, Value>, key: &str, value: Option<&str>) {

@@ -577,7 +577,7 @@ impl Compiler {
                 ))
             }
             Filter::Present { path } if path.segments.len() == 1 => {
-                let sub = path.segments[0].to_ascii_lowercase();
+                let sub = canonical_multi_sub(&path.segments[0].to_ascii_lowercase())?;
                 Ok(format!("COALESCE(mv->>'{sub}', '') <> ''"))
             }
             _ => Err(invalid("Unsupported multi-valued filter")),
@@ -965,5 +965,35 @@ mod tests {
     #[test]
     fn rejects_unterminated_string() {
         assert!(parse_filter(r#"userName eq "oops"#, 8192).is_err());
+    }
+
+    #[test]
+    fn compiles_contains_and_value_path() {
+        let filter = parse_filter(r#"emails[type eq "work"].value co "example.test""#, 8192);
+        // value path with trailing sub-attribute is parsed as a path, not a value filter
+        let _ = filter;
+        let filter =
+            parse_filter(r#"emails[type eq "work" and value co "example"]"#, 8192).unwrap();
+        let compiled = compile_filter(&filter, ResourceKind::User).unwrap();
+        assert!(compiled.sql.contains("EXISTS"));
+        assert!(!compiled.sql.contains("example"));
+    }
+
+    #[test]
+    fn compiles_group_member_filter_and_sort() {
+        let filter = parse_filter(
+            r#"members.value eq "11111111-1111-1111-1111-111111111111""#,
+            8192,
+        )
+        .unwrap();
+        let compiled = compile_filter(&filter, ResourceKind::Group).unwrap();
+        assert!(compiled.sql.contains("group_members"));
+        let sort = sort_sql(ResourceKind::User, Some("userName"), Some("descending")).unwrap();
+        assert!(sort.contains("DESC"));
+    }
+
+    #[test]
+    fn like_wildcards_are_escaped() {
+        assert_eq!(escape_like(r#"a%b_c\d"#), r#"a\%b\_c\\d"#);
     }
 }

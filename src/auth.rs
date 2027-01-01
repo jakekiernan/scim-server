@@ -12,7 +12,7 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const TOKEN_PREFIX: &str = "scim_";
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct IssuedToken {
     pub id: Uuid,
     pub name: String,
@@ -21,15 +21,27 @@ pub struct IssuedToken {
     pub hash: Vec<u8>,
 }
 
+impl std::fmt::Debug for IssuedToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedToken")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("raw", &"<redacted>")
+            .field("prefix", &self.prefix)
+            .field("hash", &"<redacted>")
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct TokenRecord {
     pub id: Uuid,
     pub name: String,
     pub token_prefix: String,
     pub token_hash: Vec<u8>,
-    pub created_at: chrono::DateTime<chrono::Utc>,
-    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
-    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub created_at: time::OffsetDateTime,
+    pub last_used_at: Option<time::OffsetDateTime>,
+    pub revoked_at: Option<time::OffsetDateTime>,
 }
 
 pub fn generate_token(name: impl Into<String>, pepper: &str) -> AppResult<IssuedToken> {
@@ -75,6 +87,12 @@ pub fn extract_bearer(header: Option<&str>) -> Option<&str> {
 
 pub fn looks_like_token(token: &str) -> bool {
     token.starts_with(TOKEN_PREFIX) && token.len() >= TOKEN_PREFIX.len() + 32
+}
+
+/// Constant-time dummy hash used when no token row is found, so missing and
+/// unknown tokens take a similar compare path after the HMAC.
+pub fn dummy_hash() -> [u8; 32] {
+    [0u8; 32]
 }
 
 #[cfg(test)]

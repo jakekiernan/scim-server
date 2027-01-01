@@ -10,8 +10,22 @@ use crate::config::Config;
 use crate::error::AppResult;
 
 pub async fn connect(database_url: &str) -> anyhow::Result<PgPool> {
+    connect_with_timeout(database_url, 5_000).await
+}
+
+pub async fn connect_with_timeout(
+    database_url: &str,
+    statement_timeout_ms: u64,
+) -> anyhow::Result<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(10)
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                let sql = format!("SET statement_timeout = {statement_timeout_ms}");
+                sqlx::query(&sql).execute(conn).await?;
+                Ok(())
+            })
+        })
         .connect(database_url)
         .await?;
     Ok(pool)
