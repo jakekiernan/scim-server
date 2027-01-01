@@ -1,0 +1,107 @@
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
+use hmac::{Hmac, Mac};
+use rand::RngCore;
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
+use uuid::Uuid;
+
+use crate::error::{AppError, AppResult};
+
+type HmacSha256 = Hmac<Sha256>;
+
+pub const TOKEN_PREFIX: &str = "scim_";
+
+#[derive(Debug, Clone)]
+pub struct IssuedToken {
+    pub id: Uuid,
+    pub name: String,
+    pub raw: String,
+    pub prefix: String,
+    pub hash: Vec<u8>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct TokenRecord {
+    pub id: Uuid,
+    pub name: String,
+    pub token_prefix: String,
+    pub token_hash: Vec<u8>,
+    pub created_at: chrono::DateTime<chrono::Utc>,
+    pub last_used_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub revoked_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+pub fn generate_token(name: impl Into<String>, pepper: &str) -> AppResult<IssuedToken> {
+    let mut bytes = [0u8; 32];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let raw = format!("{TOKEN_PREFIX}{}", URL_SAFE_NO_PAD.encode(bytes));
+    let hash = hash_token(&raw, pepper)?;
+    let prefix = raw.chars().take(12).collect();
+    Ok(IssuedToken {
+        id: Uuid::new_v4(),
+        name: name.into(),
+        raw,
+        prefix,
+        hash,
+    })
+}
+
+pub fn hash_token(token: &str, pepper: &str) -> AppResult<Vec<u8>> {
+    let mut mac = HmacSha256::new_from_slice(pepper.as_bytes())
+        .map_err(|_| AppError::Internal(anyhow::anyhow!("invalid token pepper")))?;
+    mac.update(token.as_bytes());
+    Ok(mac.finalize().into_bytes().to_vec())
+}
+
+pub fn hashes_equal(left: &[u8], right: &[u8]) -> bool {
+    left.ct_eq(right).into()
+}
+
+pub fn extract_bearer(header: Option<&str>) -> Option<&str> {
+    let header = header?;
+    let (scheme, token) = header.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let token = token.trim();
+        if token.is_empty() {
+            None
+        } else {
+            Some(token)
+        }
+    } else {
+        None
+    }
+}
+
+pub fn looks_like_token(token: &str) -> bool {
+    token.starts_with(TOKEN_PREFIX) && token.len() >= TOKEN_PREFIX.len() + 32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_tokens_round_trip_hmac() {
+        let issued = generate_token("okta-dev", "pepper-pepper-pepper").unwrap();
+        let hashed = hash_token(&issued.raw, "pepper-pepper-pepper").unwrap();
+        assert!(hashes_equal(&issued.hash, &hashed));
+        assert!(issued.raw.starts_with(TOKEN_PREFIX));
+        assert!(looks_like_token(&issued.raw));
+    }
+
+    #[test]
+    fn different_pepper_changes_hash() {
+        let issued = generate_token("entra-dev", "pepper-pepper-pepper").unwrap();
+        let other = hash_token(&issued.raw, "another-pepper-value").unwrap();
+        assert!(!hashes_equal(&issued.hash, &other));
+    }
+
+    #[test]
+    fn bearer_parser_is_scheme_insensitive() {
+        assert_eq!(extract_bearer(Some("Bearer abc")), Some("abc"));
+        assert_eq!(extract_bearer(Some("bearer abc")), Some("abc"));
+        assert_eq!(extract_bearer(Some("Basic abc")), None);
+        assert_eq!(extract_bearer(Some("Bearer ")), None);
+    }
+}
