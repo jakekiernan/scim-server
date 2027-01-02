@@ -102,6 +102,18 @@ impl AppError {
         Self::bad_request(ScimType::InvalidValue, detail)
     }
 
+    /// Another write got in first, and running this one again may succeed.
+    pub fn is_write_conflict(&self) -> bool {
+        match self {
+            Self::PreconditionFailed => true,
+            Self::Database(err) => err
+                .as_database_error()
+                .and_then(|err| err.code())
+                .is_some_and(|code| matches!(code.as_ref(), "40001" | "40P01")),
+            _ => false,
+        }
+    }
+
     pub fn invalid_cursor() -> Self {
         Self::bad_request(ScimType::InvalidCursor, "Cursor value is invalid")
     }

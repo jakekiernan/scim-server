@@ -197,7 +197,7 @@ curl -sS "$BASE/readyz"
 | `SCIM_BASE_URL` | no | Public base URL used in `meta.location` |
 | `SCIM_CURSOR_TIMEOUT_SECS` | no | Cursor lifetime in seconds, default `3600` |
 | `BIND_ADDR` | no | Listen address, default `0.0.0.0:8080` |
-| `SCIM_BOOTSTRAP_TOKEN` | no | If set and no tokens exist, hash and store this token at startup |
+| `SCIM_BOOTSTRAP_TOKEN` | no | If set and no active tokens exist, hash and store this token at startup |
 | `LOG_FORMAT` | no | `json` (default) or `pretty` |
 | `RUST_LOG` | no | Tracing filter, default `info` |
 
@@ -206,7 +206,7 @@ CLI:
 ```text
 scim-server serve
 scim-server migrate
-scim-server token create --name <label>
+scim-server token create --name <label> [--read-only] [--expires-in-days <n>]
 scim-server token list
 scim-server token revoke --id <uuid>
 ```

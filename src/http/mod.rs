@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -147,8 +147,14 @@ async fn require_auth(State(state): State<AppState>, request: Request, next: Nex
     };
     match tokens::find_by_hash(&state.pool, &hash).await {
         Ok(Some(record))
-            if record.revoked_at.is_none() && hashes_equal(&record.token_hash, &hash) =>
+            if record.is_usable(time::OffsetDateTime::now_utc())
+                && hashes_equal(&record.token_hash, &hash) =>
         {
+            let reads = matches!(*request.method(), Method::GET | Method::HEAD);
+            if record.read_only && !reads {
+                return AppError::scim(StatusCode::FORBIDDEN, None, "Token is read-only")
+                    .into_response();
+            }
             if let Err(err) = tokens::touch(&state.pool, record.id).await {
                 tracing::warn!(error = %err, token_id = %record.id, "failed to update token last_used_at");
             }

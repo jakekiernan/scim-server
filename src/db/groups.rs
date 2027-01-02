@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
 use sqlx::{PgPool, Postgres, QueryBuilder};
@@ -210,10 +210,6 @@ pub async fn delete(pool: &PgPool, id: Uuid, expected_version: Option<i64>) -> A
         }
     }
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM group_members WHERE member_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
     let result = sqlx::query("DELETE FROM groups WHERE id = $1 AND version = $2")
         .bind(id)
         .bind(current.version)
@@ -222,82 +218,170 @@ pub async fn delete(pool: &PgPool, id: Uuid, expected_version: Option<i64>) -> A
     if result.rows_affected() == 0 {
         return Err(AppError::PreconditionFailed);
     }
+    remove_everywhere(&mut tx, id).await?;
     tx.commit().await?;
     Ok(())
 }
 
+/// Drops a deleted user or group from every group that lists it. Those groups
+/// change, so their versions do too. Delete the resource first: that lock keeps
+/// a concurrent write from adding it back.
+pub(super) async fn remove_everywhere(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    member_id: Uuid,
+) -> AppResult<()> {
+    sqlx::query(
+        r#"
+        WITH removed AS (
+            DELETE FROM group_members WHERE member_id = $1 RETURNING group_id
+        )
+        UPDATE groups SET version = version + 1, updated_at = now()
+        WHERE id IN (SELECT group_id FROM removed)
+        "#,
+    )
+    .bind(member_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+/// Writes only the difference between the stored and requested members, so one
+/// change to a large group stays small.
 async fn replace_members(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     group_id: Uuid,
     members: &[Member],
 ) -> AppResult<()> {
-    sqlx::query("DELETE FROM group_members WHERE group_id = $1")
-        .bind(group_id)
-        .execute(&mut **tx)
-        .await?;
-
+    let mut wanted: Vec<(Uuid, Option<String>)> = Vec::with_capacity(members.len());
     let mut seen = HashSet::new();
     for member in members {
         let member_id = Uuid::parse_str(&member.value)
             .map_err(|_| AppError::invalid_value("member.value must be a UUID"))?;
-        if !seen.insert(member_id) {
-            continue;
+        if seen.insert(member_id) {
+            wanted.push((member_id, member.display.clone()));
         }
-        let member_type = resolve_member_type(tx, member_id).await?;
-        if member_type == "Group" {
-            reject_cycle(tx, group_id, member_id).await?;
-        }
-        sqlx::query(
-            r#"
-            INSERT INTO group_members (group_id, member_id, member_type, display)
-            VALUES ($1, $2, $3, $4)
-            "#,
-        )
-        .bind(group_id)
-        .bind(member_id)
-        .bind(member_type)
-        .bind(&member.display)
-        .execute(&mut **tx)
-        .await?;
     }
+
+    let stored: HashMap<Uuid, Option<String>> = sqlx::query_as::<_, (Uuid, Option<String>)>(
+        "SELECT member_id, display FROM group_members WHERE group_id = $1",
+    )
+    .bind(group_id)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .collect();
+
+    let removed: Vec<Uuid> = stored
+        .keys()
+        .filter(|id| !seen.contains(*id))
+        .copied()
+        .collect();
+    if !removed.is_empty() {
+        sqlx::query("DELETE FROM group_members WHERE group_id = $1 AND member_id = ANY($2)")
+            .bind(group_id)
+            .bind(&removed)
+            .execute(&mut **tx)
+            .await?;
+    }
+
+    let changed: Vec<(Uuid, Option<String>)> = wanted
+        .into_iter()
+        .filter(|(id, display)| stored.get(id) != Some(display))
+        .collect();
+    if changed.is_empty() {
+        return Ok(());
+    }
+    let (ids, displays): (Vec<Uuid>, Vec<Option<String>>) = changed.into_iter().unzip();
+    let types = resolve_member_types(tx, &ids).await?;
+    let added_groups: Vec<Uuid> = ids
+        .iter()
+        .zip(&types)
+        .filter(|(id, kind)| kind.as_str() == "Group" && !stored.contains_key(*id))
+        .map(|(id, _)| *id)
+        .collect();
+    if !added_groups.is_empty() {
+        reject_cycle(tx, group_id, &added_groups).await?;
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO group_members (group_id, member_id, member_type, display)
+        SELECT $1, member_id, member_type, display
+        FROM UNNEST($2::uuid[], $3::text[], $4::text[]) AS m (member_id, member_type, display)
+        ON CONFLICT (group_id, member_id) DO UPDATE SET display = EXCLUDED.display
+        "#,
+    )
+    .bind(group_id)
+    .bind(&ids)
+    .bind(&types)
+    .bind(&displays)
+    .execute(&mut **tx)
+    .await?;
     Ok(())
 }
 
-async fn resolve_member_type(
+/// Returns the type of each id, in order. The row locks keep a member from being
+/// deleted before this transaction commits.
+async fn resolve_member_types(
     tx: &mut sqlx::Transaction<'_, Postgres>,
-    member_id: Uuid,
-) -> AppResult<&'static str> {
-    let user: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM users WHERE id = $1")
-        .bind(member_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-    if user.is_some() {
-        return Ok("User");
-    }
-    let group: Option<(Uuid,)> = sqlx::query_as("SELECT id FROM groups WHERE id = $1")
-        .bind(member_id)
-        .fetch_optional(&mut **tx)
-        .await?;
-    if group.is_some() {
-        return Ok("Group");
-    }
-    Err(AppError::invalid_value("Group member does not exist"))
+    ids: &[Uuid],
+) -> AppResult<Vec<String>> {
+    let users: HashSet<Uuid> = sqlx::query_scalar::<_, Uuid>(
+        "SELECT id FROM users WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
+    )
+    .bind(ids)
+    .fetch_all(&mut **tx)
+    .await?
+    .into_iter()
+    .collect();
+    let rest: Vec<Uuid> = ids
+        .iter()
+        .filter(|id| !users.contains(*id))
+        .copied()
+        .collect();
+    let groups: HashSet<Uuid> = if rest.is_empty() {
+        HashSet::new()
+    } else {
+        sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM groups WHERE id = ANY($1) ORDER BY id FOR KEY SHARE",
+        )
+        .bind(&rest)
+        .fetch_all(&mut **tx)
+        .await?
+        .into_iter()
+        .collect()
+    };
+    ids.iter()
+        .map(|id| {
+            if users.contains(id) {
+                Ok("User".to_string())
+            } else if groups.contains(id) {
+                Ok("Group".to_string())
+            } else {
+                Err(AppError::invalid_value("Group member does not exist"))
+            }
+        })
+        .collect()
 }
 
 async fn reject_cycle(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     group_id: Uuid,
-    member_id: Uuid,
+    added: &[Uuid],
 ) -> AppResult<()> {
-    if group_id == member_id {
+    if added.contains(&group_id) {
         return Err(AppError::invalid_value("A group cannot contain itself"));
     }
+    // Two transactions could each add half of a cycle that neither can see, so
+    // nesting changes run one at a time.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('scim group nesting'))")
+        .execute(&mut **tx)
+        .await?;
     let cycle: Option<(i32,)> = sqlx::query_as(
         r#"
         WITH RECURSIVE walk AS (
             SELECT member_id
             FROM group_members
-            WHERE group_id = $1 AND member_type = 'Group'
+            WHERE group_id = ANY($1) AND member_type = 'Group'
             UNION
             SELECT gm.member_id
             FROM group_members gm
@@ -307,7 +391,7 @@ async fn reject_cycle(
         SELECT 1 FROM walk WHERE member_id = $2
         "#,
     )
-    .bind(member_id)
+    .bind(added)
     .bind(group_id)
     .fetch_optional(&mut **tx)
     .await?;
@@ -336,8 +420,7 @@ async fn hydrate_many(pool: &PgPool, rows: Vec<GroupRow>) -> AppResult<Vec<Group
     .fetch_all(pool)
     .await?;
 
-    let mut by_group: std::collections::HashMap<Uuid, Vec<Member>> =
-        std::collections::HashMap::new();
+    let mut by_group: HashMap<Uuid, Vec<Member>> = HashMap::new();
     for (group_id, member_id, member_type, display) in memberships {
         by_group.entry(group_id).or_default().push(Member {
             value: member_id.to_string(),

@@ -302,10 +302,6 @@ pub async fn delete(pool: &PgPool, id: Uuid, expected_version: Option<i64>) -> A
         }
     }
     let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM group_members WHERE member_id = $1")
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
     let result = sqlx::query("DELETE FROM users WHERE id = $1 AND version = $2")
         .bind(id)
         .bind(current.version)
@@ -314,6 +310,7 @@ pub async fn delete(pool: &PgPool, id: Uuid, expected_version: Option<i64>) -> A
     if result.rows_affected() == 0 {
         return Err(AppError::PreconditionFailed);
     }
+    super::groups::remove_everywhere(&mut tx, id).await?;
     tx.commit().await?;
     Ok(())
 }

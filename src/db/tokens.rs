@@ -7,14 +7,16 @@ use crate::error::AppResult;
 pub async fn insert(pool: &PgPool, token: &IssuedToken) -> AppResult<()> {
     sqlx::query(
         r#"
-        INSERT INTO api_tokens (id, name, token_prefix, token_hash)
-        VALUES ($1, $2, $3, $4)
+        INSERT INTO api_tokens (id, name, token_prefix, token_hash, read_only, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
         "#,
     )
     .bind(token.id)
     .bind(&token.name)
     .bind(&token.prefix)
     .bind(&token.hash)
+    .bind(token.read_only)
+    .bind(token.expires_at)
     .execute(pool)
     .await?;
     Ok(())
@@ -23,7 +25,8 @@ pub async fn insert(pool: &PgPool, token: &IssuedToken) -> AppResult<()> {
 pub async fn find_by_hash(pool: &PgPool, hash: &[u8]) -> AppResult<Option<TokenRecord>> {
     let record = sqlx::query_as::<_, TokenRecord>(
         r#"
-        SELECT id, name, token_prefix, token_hash, created_at, last_used_at, revoked_at
+        SELECT id, name, token_prefix, token_hash, created_at, last_used_at, revoked_at,
+               read_only, expires_at
         FROM api_tokens
         WHERE token_hash = $1
         "#,
@@ -34,18 +37,27 @@ pub async fn find_by_hash(pool: &PgPool, hash: &[u8]) -> AppResult<Option<TokenR
     Ok(record)
 }
 
+/// Records use to the nearest minute. An identity provider sends every request
+/// with one token, so an update each time would serialize them on one row.
 pub async fn touch(pool: &PgPool, id: Uuid) -> AppResult<()> {
-    sqlx::query("UPDATE api_tokens SET last_used_at = now() WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
+    sqlx::query(
+        r#"
+        UPDATE api_tokens SET last_used_at = now()
+        WHERE id = $1
+          AND (last_used_at IS NULL OR last_used_at < now() - interval '1 minute')
+        "#,
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
     Ok(())
 }
 
 pub async fn list(pool: &PgPool) -> AppResult<Vec<TokenRecord>> {
     let rows = sqlx::query_as::<_, TokenRecord>(
         r#"
-        SELECT id, name, token_prefix, token_hash, created_at, last_used_at, revoked_at
+        SELECT id, name, token_prefix, token_hash, created_at, last_used_at, revoked_at,
+               read_only, expires_at
         FROM api_tokens
         ORDER BY created_at ASC
         "#,

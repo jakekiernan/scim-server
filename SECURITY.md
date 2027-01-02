@@ -28,9 +28,9 @@ Please do not include real directory data, production tokens, or employer system
 
 ## Deliberate tradeoffs
 
-- Static bearer tokens match Entra ID and common Okta app configurations. A leaked token is full directory access. Rotate by minting a replacement, updating the IdP, then revoking the old token id.
+- Static bearer tokens match Entra ID and common Okta app configurations. A leaked read-write token is full directory access. Give reporting tools a `--read-only` token, and set `--expires-in-days` where the IdP owner can renew it. Rotate by minting a replacement, updating the IdP, then revoking the old token id.
 - HMAC is used for API tokens because they are high-entropy secrets, not user passwords.
-- `If-Match` is enforced when present. PUT and PATCH also use the version read at the start of the request so concurrent writes fail with 412 instead of silently losing an update.
+- `If-Match` is enforced when present. A mismatch returns 412. IdPs usually omit it, and may not retry a 412, so the server reapplies such a PATCH to the newer version itself. Concurrent PATCH requests all take effect. For PUT without `If-Match`, the last write wins.
 - Entra ID's default PATCH dialect is accepted: string booleans for `active`, and member removal with a value array. A literal RFC reading of that member-remove payload would wipe the group.
 - Rate limiting is expected at the reverse proxy. The process enforces body, filter, page, member, and statement timeouts.
 

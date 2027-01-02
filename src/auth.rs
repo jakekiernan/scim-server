@@ -19,6 +19,8 @@ pub struct IssuedToken {
     pub raw: String,
     pub prefix: String,
     pub hash: Vec<u8>,
+    pub read_only: bool,
+    pub expires_at: Option<time::OffsetDateTime>,
 }
 
 impl std::fmt::Debug for IssuedToken {
@@ -29,6 +31,8 @@ impl std::fmt::Debug for IssuedToken {
             .field("raw", &"<redacted>")
             .field("prefix", &self.prefix)
             .field("hash", &"<redacted>")
+            .field("read_only", &self.read_only)
+            .field("expires_at", &self.expires_at)
             .finish()
     }
 }
@@ -42,6 +46,14 @@ pub struct TokenRecord {
     pub created_at: time::OffsetDateTime,
     pub last_used_at: Option<time::OffsetDateTime>,
     pub revoked_at: Option<time::OffsetDateTime>,
+    pub read_only: bool,
+    pub expires_at: Option<time::OffsetDateTime>,
+}
+
+impl TokenRecord {
+    pub fn is_usable(&self, now: time::OffsetDateTime) -> bool {
+        self.revoked_at.is_none() && self.expires_at.is_none_or(|expires| now < expires)
+    }
 }
 
 pub fn generate_token(name: impl Into<String>, pepper: &str) -> AppResult<IssuedToken> {
@@ -56,6 +68,8 @@ pub fn generate_token(name: impl Into<String>, pepper: &str) -> AppResult<Issued
         raw,
         prefix,
         hash,
+        read_only: false,
+        expires_at: None,
     })
 }
 
