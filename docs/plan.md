@@ -340,7 +340,7 @@ After deploy, an operator can point an Okta or Entra provisioning app at the ser
 | Single privilege level | Matches IdP provisioning apps. | A leaked token is full directory access. Treat tokens like production credentials. |
 | Honor Entra's non-compliant member remove | Prevents accidental group wipe. | Slightly diverges from a literal RFC `remove` with no filter. Documented; RFC-compliant filtered removes still work. |
 | Coerce `"True"` / `"False"` strings | Entra deactivation actually deactivates. | Slightly looser than strict JSON boolean typing. Other strings are rejected. |
-| Allow writes without `If-Match` | IdPs do not send it. | Writes still compare against the version read at request start, so a concurrent update returns 412. |
+| Allow writes without `If-Match` | IdPs do not send it. | The server retries the write against the newer version, so concurrent PATCH requests all apply. |
 | Store unknown attributes | IdP custom mappings survive GET/PUT. | Larger rows; values are still size-limited. |
 | HTTP in-process | Simple container. | Operator must provide TLS. README states this. |
 | No in-process global rate limit | Avoids a false sense of safety in multi-replica deploys. | Put rate limits on the reverse proxy. |

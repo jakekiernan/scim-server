@@ -986,3 +986,206 @@ async fn attribute_names_are_case_insensitive() {
     let body: Value = renamed.json().await.unwrap();
     assert_eq!(body["totalResults"], 1);
 }
+
+async fn create_user(app: &TestApp, name: &str) -> String {
+    let response = app
+        .send(
+            reqwest::Method::POST,
+            "/scim/v2/Users",
+            Some(sample_user(name)),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let user: Value = response.json().await.unwrap();
+    user["id"].as_str().unwrap().to_string()
+}
+
+async fn create_group(app: &TestApp, name: &str, members: &[&str]) -> Value {
+    let members: Vec<Value> = members.iter().map(|id| json!({ "value": id })).collect();
+    let response = app
+        .send(
+            reqwest::Method::POST,
+            "/scim/v2/Groups",
+            Some(json!({
+                "schemas": [GROUP_SCHEMA],
+                "displayName": name,
+                "members": members
+            })),
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response.json().await.unwrap()
+}
+
+fn add_member(id: &str) -> Value {
+    json!({
+        "schemas": [PATCH_SCHEMA],
+        "Operations": [{ "op": "add", "path": "members", "value": [{ "value": id }] }]
+    })
+}
+
+#[tokio::test]
+async fn concurrent_member_adds_all_apply() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+    let group = create_group(&app, "Everyone", &[]).await;
+    let path = format!("/scim/v2/Groups/{}", group["id"].as_str().unwrap());
+
+    let mut requests = Vec::new();
+    for index in 0..12 {
+        let user = create_user(&app, &format!("user{index}@example.test")).await;
+        requests.push(tokio::spawn(
+            app.client
+                .patch(app.url(&path))
+                .bearer_auth(&app.token)
+                .header("Content-Type", "application/scim+json")
+                .json(&add_member(&user))
+                .send(),
+        ));
+    }
+    for request in requests {
+        let response = request.await.unwrap().unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    let group: Value = app
+        .send(reqwest::Method::GET, &path, None)
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(group["members"].as_array().unwrap().len(), 12);
+
+    let stale = app
+        .client
+        .patch(app.url(&path))
+        .bearer_auth(&app.token)
+        .header("If-Match", "W/\"1\"")
+        .header("Content-Type", "application/scim+json")
+        .json(&add_member("00000000-0000-0000-0000-000000000000"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale.status(), StatusCode::PRECONDITION_FAILED);
+}
+
+#[tokio::test]
+async fn member_change_leaves_other_rows_alone() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+    let kept = create_user(&app, "kept@example.test").await;
+    let added = create_user(&app, "added@example.test").await;
+    let group = create_group(&app, "Stable", &[&kept]).await;
+    let path = format!("/scim/v2/Groups/{}", group["id"].as_str().unwrap());
+
+    let row = "SELECT xmin::text FROM group_members WHERE member_id::text = $1";
+    let before: String = sqlx::query_scalar(row)
+        .bind(&kept)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let patched = app
+        .send(reqwest::Method::PATCH, &path, Some(add_member(&added)))
+        .await;
+    assert_eq!(patched.status(), StatusCode::OK);
+    let after: String = sqlx::query_scalar(row)
+        .bind(&kept)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(before, after);
+
+    let missing = app
+        .send(
+            reqwest::Method::PATCH,
+            &path,
+            Some(add_member("00000000-0000-0000-0000-000000000000")),
+        )
+        .await;
+    assert_eq!(missing.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn deleting_a_member_changes_the_group_version() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+    let user = create_user(&app, "leaver@example.test").await;
+    let child = create_group(&app, "Child", &[]).await;
+    let child_id = child["id"].as_str().unwrap();
+    let parent = create_group(&app, "Parent", &[&user, child_id]).await;
+    let path = format!("/scim/v2/Groups/{}", parent["id"].as_str().unwrap());
+
+    let mut version = parent["meta"]["version"].clone();
+    for (resource, left) in [
+        (format!("/scim/v2/Users/{user}"), 1),
+        (format!("/scim/v2/Groups/{child_id}"), 0),
+    ] {
+        let deleted = app.send(reqwest::Method::DELETE, &resource, None).await;
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+        let current: Value = app
+            .send(reqwest::Method::GET, &path, None)
+            .await
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(current["members"].as_array().map_or(0, Vec::len), left);
+        assert_ne!(current["meta"]["version"], version);
+        version = current["meta"]["version"].clone();
+    }
+}
+
+#[tokio::test]
+async fn nested_group_cycle_is_rejected() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+    let inner = create_group(&app, "Inner", &[]).await;
+    let inner_id = inner["id"].as_str().unwrap();
+    let outer = create_group(&app, "Outer", &[inner_id]).await;
+    let outer_id = outer["id"].as_str().unwrap();
+
+    for member in [outer_id, inner_id] {
+        let response = app
+            .send(
+                reqwest::Method::PATCH,
+                &format!("/scim/v2/Groups/{inner_id}"),
+                Some(add_member(member)),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+}
+
+#[tokio::test]
+async fn token_limits_are_enforced() {
+    let _guard = TEST_LOCK.lock().await;
+    let app = TestApp::start().await;
+    let pepper = "integration-test-pepper-32chars!!";
+    let now = time::OffsetDateTime::now_utc();
+
+    let mut reader = generate_token("reader", pepper).unwrap();
+    reader.read_only = true;
+    reader.expires_at = Some(now + time::Duration::hours(1));
+    tokens::insert(&app.pool, &reader).await.unwrap();
+    let mut expired = generate_token("expired", pepper).unwrap();
+    expired.expires_at = Some(now - time::Duration::hours(1));
+    tokens::insert(&app.pool, &expired).await.unwrap();
+
+    let list = |token: &str| app.client.get(app.url("/scim/v2/Users")).bearer_auth(token);
+    let allowed = list(&reader.raw).send().await.unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    let refused = list(&expired.raw).send().await.unwrap();
+    assert_eq!(refused.status(), StatusCode::UNAUTHORIZED);
+
+    let write = app
+        .client
+        .post(app.url("/scim/v2/Users"))
+        .bearer_auth(&reader.raw)
+        .header("Content-Type", "application/scim+json")
+        .json(&sample_user("blocked@example.test"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(write.status(), StatusCode::FORBIDDEN);
+    let body: Value = write.json().await.unwrap();
+    assert_eq!(body["status"], "403");
+}

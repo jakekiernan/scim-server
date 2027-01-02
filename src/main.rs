@@ -3,6 +3,7 @@ use scim_server::auth::generate_token;
 use scim_server::config::Config;
 use scim_server::db::{self, tokens};
 use scim_server::{app, build_state, telemetry};
+use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
 #[derive(Parser, Debug)]
@@ -31,6 +32,12 @@ enum TokenCommand {
     Create {
         #[arg(long)]
         name: String,
+        /// Allow GET requests only
+        #[arg(long)]
+        read_only: bool,
+        /// Stop accepting the token after this many days
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        expires_in_days: Option<u16>,
     },
     /// List token metadata. Raw tokens are never stored or shown.
     List,
@@ -77,11 +84,22 @@ async fn token_cmd(command: TokenCommand) -> anyhow::Result<()> {
     let pool = db::connect(&config.database_url).await?;
     db::migrate(&pool).await?;
     match command {
-        TokenCommand::Create { name } => {
-            let issued = generate_token(name, &config.token_pepper)?;
+        TokenCommand::Create {
+            name,
+            read_only,
+            expires_in_days,
+        } => {
+            let mut issued = generate_token(name, &config.token_pepper)?;
+            issued.read_only = read_only;
+            issued.expires_at = expires_in_days
+                .map(|days| OffsetDateTime::now_utc() + Duration::days(i64::from(days)));
             tokens::insert(&pool, &issued).await?;
             println!("id: {}", issued.id);
             println!("name: {}", issued.name);
+            println!("access: {}", access(issued.read_only));
+            if let Some(expires) = issued.expires_at {
+                println!("expires: {expires}");
+            }
             println!("token: {}", issued.raw);
             println!("Store this token now. It cannot be recovered later.");
         }
@@ -89,12 +107,19 @@ async fn token_cmd(command: TokenCommand) -> anyhow::Result<()> {
             for token in tokens::list(&pool).await? {
                 let status = if token.revoked_at.is_some() {
                     "revoked"
-                } else {
+                } else if token.is_usable(OffsetDateTime::now_utc()) {
                     "active"
+                } else {
+                    "expired"
                 };
                 println!(
-                    "{}  {}  prefix={}  {}  created={}",
-                    token.id, token.name, token.token_prefix, status, token.created_at
+                    "{}  {}  prefix={}  {}  {}  created={}",
+                    token.id,
+                    token.name,
+                    token.token_prefix,
+                    status,
+                    access(token.read_only),
+                    token.created_at
                 );
             }
         }
@@ -109,6 +134,26 @@ async fn token_cmd(command: TokenCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn access(read_only: bool) -> &'static str {
+    if read_only {
+        "read-only"
+    } else {
+        "read-write"
+    }
+}
+
+/// Waits for Ctrl-C, or for the SIGTERM that Docker and Kubernetes send.
 async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
     let _ = tokio::signal::ctrl_c().await;
 }

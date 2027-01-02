@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -15,10 +17,10 @@ use crate::scim::cursor::{
 };
 use crate::scim::discovery;
 use crate::scim::filter::{compile_filter, parse_filter, sort_sql, ResourceKind, SortSpec};
-use crate::scim::patch::{apply_patch, parse_patch, PatchResource};
+use crate::scim::patch::{apply_patch, parse_patch, PatchRequest, PatchResource};
 use crate::scim::resource::{
     apply_sparse, cursor_list_response, group_to_json, list_response, parse_group_write,
-    parse_user_write, user_to_json,
+    parse_user_write, user_to_json, GroupRecord, UserRecord,
 };
 use crate::scim::{etag_for, GROUP_SCHEMA, USER_SCHEMA};
 use time::OffsetDateTime;
@@ -215,11 +217,14 @@ pub async fn replace_user(
     let id = parse_id(&id)?;
     reject_mismatched_id(&body, id)?;
     let write = parse_user_write(body, &state.config)?;
-    let current = users::get(&state.pool, id)
-        .await?
-        .ok_or_else(|| AppError::not_found("User not found"))?;
-    let expected = parse_if_match(&headers)?.unwrap_or(current.version);
-    let user = users::replace(&state.pool, id, &write, Some(expected)).await?;
+    let expected = parse_if_match(&headers)?;
+    let mut attempt = 0;
+    let user = loop {
+        match users::replace(&state.pool, id, &write, expected).await {
+            Err(err) if retry_write(&err, expected, &mut attempt).await => {}
+            result => break result?,
+        }
+    };
     tracing::info!(user_id = %user.id, "replaced user");
     Ok(scim_json(
         StatusCode::OK,
@@ -235,21 +240,15 @@ pub async fn patch_user(
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
     let id = parse_id(&id)?;
-    let current = users::get(&state.pool, id)
-        .await?
-        .ok_or_else(|| AppError::not_found("User not found"))?;
-    if let Some(expected) = parse_if_match(&headers)? {
-        if expected != current.version {
-            return Err(AppError::PreconditionFailed);
-        }
-    }
+    let expected = parse_if_match(&headers)?;
     let request = parse_patch(body, state.config.max_patch_ops)?;
-    let mut resource = user_to_json(&current, &state.config);
-    apply_patch(&mut resource, &request, PatchResource::User)?;
-    restore_required(&mut resource, "userName", &current.user_name);
-    restore_schema(&mut resource, USER_SCHEMA);
-    let write = parse_user_write(resource, &state.config)?;
-    let user = users::replace(&state.pool, id, &write, Some(current.version)).await?;
+    let mut attempt = 0;
+    let user = loop {
+        match apply_user_patch(&state, id, &request, expected).await {
+            Err(err) if retry_write(&err, expected, &mut attempt).await => {}
+            result => break result?,
+        }
+    };
     tracing::info!(user_id = %user.id, "patched user");
     Ok(scim_json(
         StatusCode::OK,
@@ -258,13 +257,40 @@ pub async fn patch_user(
     ))
 }
 
+async fn apply_user_patch(
+    state: &AppState,
+    id: Uuid,
+    request: &PatchRequest,
+    expected: Option<i64>,
+) -> AppResult<UserRecord> {
+    let current = users::get(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found("User not found"))?;
+    if expected.is_some_and(|version| version != current.version) {
+        return Err(AppError::PreconditionFailed);
+    }
+    let mut resource = user_to_json(&current, &state.config);
+    apply_patch(&mut resource, request, PatchResource::User)?;
+    restore_required(&mut resource, "userName", &current.user_name);
+    restore_schema(&mut resource, USER_SCHEMA);
+    let write = parse_user_write(resource, &state.config)?;
+    users::replace(&state.pool, id, &write, Some(current.version)).await
+}
+
 pub async fn delete_user(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let id = parse_id(&id)?;
-    users::delete(&state.pool, id, parse_if_match(&headers)?).await?;
+    let expected = parse_if_match(&headers)?;
+    let mut attempt = 0;
+    loop {
+        match users::delete(&state.pool, id, expected).await {
+            Err(err) if retry_write(&err, expected, &mut attempt).await => {}
+            result => break result?,
+        }
+    }
     tracing::info!(user_id = %id, "deleted user");
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -386,11 +412,14 @@ pub async fn replace_group(
     let id = parse_id(&id)?;
     reject_mismatched_id(&body, id)?;
     let write = parse_group_write(body, &state.config)?;
-    let current = groups::get(&state.pool, id)
-        .await?
-        .ok_or_else(|| AppError::not_found("Group not found"))?;
-    let expected = parse_if_match(&headers)?.unwrap_or(current.version);
-    let group = groups::replace(&state.pool, id, &write, Some(expected)).await?;
+    let expected = parse_if_match(&headers)?;
+    let mut attempt = 0;
+    let group = loop {
+        match groups::replace(&state.pool, id, &write, expected).await {
+            Err(err) if retry_write(&err, expected, &mut attempt).await => {}
+            result => break result?,
+        }
+    };
     tracing::info!(group_id = %group.id, "replaced group");
     Ok(scim_json(
         StatusCode::OK,
@@ -406,21 +435,15 @@ pub async fn patch_group(
     Json(body): Json<Value>,
 ) -> AppResult<Response> {
     let id = parse_id(&id)?;
-    let current = groups::get(&state.pool, id)
-        .await?
-        .ok_or_else(|| AppError::not_found("Group not found"))?;
-    if let Some(expected) = parse_if_match(&headers)? {
-        if expected != current.version {
-            return Err(AppError::PreconditionFailed);
-        }
-    }
+    let expected = parse_if_match(&headers)?;
     let request = parse_patch(body, state.config.max_patch_ops)?;
-    let mut resource = group_to_json(&current, &state.config);
-    apply_patch(&mut resource, &request, PatchResource::Group)?;
-    restore_required(&mut resource, "displayName", &current.display_name);
-    restore_schema(&mut resource, GROUP_SCHEMA);
-    let write = parse_group_write(resource, &state.config)?;
-    let group = groups::replace(&state.pool, id, &write, Some(current.version)).await?;
+    let mut attempt = 0;
+    let group = loop {
+        match apply_group_patch(&state, id, &request, expected).await {
+            Err(err) if retry_write(&err, expected, &mut attempt).await => {}
+            result => break result?,
+        }
+    };
     tracing::info!(group_id = %group.id, "patched group");
     Ok(scim_json(
         StatusCode::OK,
@@ -429,15 +452,62 @@ pub async fn patch_group(
     ))
 }
 
+async fn apply_group_patch(
+    state: &AppState,
+    id: Uuid,
+    request: &PatchRequest,
+    expected: Option<i64>,
+) -> AppResult<GroupRecord> {
+    let current = groups::get(&state.pool, id)
+        .await?
+        .ok_or_else(|| AppError::not_found("Group not found"))?;
+    if expected.is_some_and(|version| version != current.version) {
+        return Err(AppError::PreconditionFailed);
+    }
+    let mut resource = group_to_json(&current, &state.config);
+    apply_patch(&mut resource, request, PatchResource::Group)?;
+    restore_required(&mut resource, "displayName", &current.display_name);
+    restore_schema(&mut resource, GROUP_SCHEMA);
+    let write = parse_group_write(resource, &state.config)?;
+    groups::replace(&state.pool, id, &write, Some(current.version)).await
+}
+
 pub async fn delete_group(
     State(state): State<AppState>,
     Path(id): Path<String>,
     headers: HeaderMap,
 ) -> AppResult<Response> {
     let id = parse_id(&id)?;
-    groups::delete(&state.pool, id, parse_if_match(&headers)?).await?;
+    let expected = parse_if_match(&headers)?;
+    let mut attempt = 0;
+    loop {
+        match groups::delete(&state.pool, id, expected).await {
+            Err(err) if retry_write(&err, expected, &mut attempt).await => {}
+            result => break result?,
+        }
+    }
     tracing::info!(group_id = %id, "deleted group");
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+const MAX_WRITE_ATTEMPTS: u32 = 20;
+
+/// Decides whether to run a write again after another one got in first, and
+/// waits before the next attempt. Okta and Entra ID send no `If-Match`, and may
+/// not retry a 412, so a conflict they cannot see is resolved here. A client
+/// that sent `If-Match` asked to be told.
+async fn retry_write(err: &AppError, expected: Option<i64>, attempt: &mut u32) -> bool {
+    let stale = matches!(err, AppError::PreconditionFailed);
+    if !err.is_write_conflict() || (stale && expected.is_some()) {
+        return false;
+    }
+    *attempt += 1;
+    if *attempt >= MAX_WRITE_ATTEMPTS {
+        return false;
+    }
+    let jitter = rand::random::<u64>() % 10;
+    tokio::time::sleep(Duration::from_millis(u64::from(*attempt) * 5 + jitter)).await;
+    true
 }
 
 fn parse_id(id: &str) -> AppResult<Uuid> {

@@ -48,6 +48,12 @@ pub async fn bootstrap_token(pool: &PgPool, config: &Config) -> AppResult<()> {
         return Ok(());
     }
     let hash = crate::auth::hash_token(raw, &config.token_pepper)?;
+    // The hash stays after a token is revoked. Storing it again would fail, and
+    // would undo the revocation if it did not.
+    if tokens::find_by_hash(pool, &hash).await?.is_some() {
+        tracing::warn!("the bootstrap token was revoked; mint a new token instead");
+        return Ok(());
+    }
     let prefix: String = raw.chars().take(12).collect();
     let issued = IssuedToken {
         id: uuid::Uuid::new_v4(),
@@ -55,6 +61,8 @@ pub async fn bootstrap_token(pool: &PgPool, config: &Config) -> AppResult<()> {
         raw: raw.to_string(),
         prefix,
         hash,
+        read_only: false,
+        expires_at: None,
     };
     tokens::insert(pool, &issued).await?;
     tracing::info!(token_id = %issued.id, "stored bootstrap API token");
